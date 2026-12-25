@@ -1,19 +1,19 @@
 // The canvas, the finger and the frame loop.
-import { H, HD, W } from './config.ts';
+import { W } from './config.ts';
 import { Game } from './game.ts';
 
 const canvas = document.getElementById('game') as HTMLCanvasElement;
 const ctx = canvas.getContext('2d')!;
-canvas.width = W * HD;
-canvas.height = H * HD;
 
 const game = new Game();
 (window as unknown as { __game: Game }).__game = game; // a handle for tests
 
+/** The picture is always W wide; its height follows the shape of the screen. */
 function fit(): void {
-  const s = Math.min(window.innerWidth / W, window.innerHeight / H);
+  const h = Math.round(Math.min(960, Math.max(700, (W * window.innerHeight) / window.innerWidth)) / 2) * 2, s = Math.min(window.innerWidth / W, window.innerHeight / h);
+  if (canvas.height !== h || canvas.width !== W) { canvas.width = W; canvas.height = h; game.resize(h); }
   canvas.style.width = `${Math.floor(W * s)}px`;
-  canvas.style.height = `${Math.floor(H * s)}px`;
+  canvas.style.height = `${Math.floor(h * s)}px`;
 }
 fit();
 window.addEventListener('resize', fit);
@@ -21,7 +21,7 @@ window.addEventListener('orientationchange', () => setTimeout(fit, 100));
 
 const world = (e: PointerEvent) => {
   const r = canvas.getBoundingClientRect();
-  return { x: ((e.clientX - r.left) / r.width) * W, y: ((e.clientY - r.top) / r.height) * H };
+  return { x: ((e.clientX - r.left) / r.width) * W, y: ((e.clientY - r.top) / r.height) * canvas.height };
 };
 // The whole page is the touch pad, so a thumb can rest off the edge of the picture.
 let finger: number | null = null;

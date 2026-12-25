@@ -1,771 +1,546 @@
-// The rally. No drawing or DOM here, so scripts/tactics.ts can play thousands of them.
+// The rally, seen from the side. No drawing or DOM here, so scripts/feel.ts can play it.
 //
-// The ball is real physics: every hit works out a launch that comes down where it
-// was aimed. Players run to it on their own, and serves happen on their own. You (or
-// the CPU) decide:
-//   pass  - when to play it: the better the timing, the better the pass
-//   set   - where along the net it goes: their blocker leans the way the pass went
-//   spike - where it lands. Holding an aim makes it more accurate, but their defender
-//           sees it and moves there.
-//   block - which sand your blocker covers, and when he jumps. Your defender takes the rest.
-import { COURT, G, M, MID, NET, NET_TOP } from './config.ts';
-import { type AttackChoice, chooseAttack, chooseServe, chooseSet } from './cpu.ts';
-import { LEVELS, type Skill, YOU } from './skill.ts';
-import { type Vec, clamp, dist, lerp, rand } from './util.ts';
+// Nothing is hit unless somebody hits it. Players run to the ball by themselves, but the
+// jump and the contact are yours: how high the ball is and where your hands are at that
+// moment decide what comes off them. The CPU plays by the same rules, with worse timing.
+import { BALL_R, G, HALF, NET_TOP, PX } from './config.ts';
+import { clamp, lerp, rand } from './util.ts';
 
 export type Side = 'you' | 'cpu';
-export type P3 = { x: number; y: number; z: number };
-export type Touch = 'serve' | 'pass' | 'set' | 'spike';
-/** What your finger does now. 'block' = they have the ball. */
-export type Control = 'pass' | 'set' | 'spike' | 'block' | 'none';
-/** How well a pass was timed. */
+export type Kind = 'pass' | 'set' | 'spike' | 'free';
+export type Pose = 'ready' | 'platform' | 'bump' | 'hands' | 'set' | 'load' | 'rise' | 'cock' | 'swing' | 'block' | 'dive' | 'land' | 'cheer' | 'sad' | 'serve';
 export type Grade = 'perfect' | 'good' | 'early' | 'late';
-export type Phase = 'serve' | 'rally' | 'dead';
+/** A drag, in art pixels: right and up are positive. */
+export type Drag = { dx: number; dy: number };
 
 export const other = (s: Side): Side => (s === 'you' ? 'cpu' : 'you');
-/** +1 or -1: the way from the net back to this side's baseline. */
-export const back = (s: Side) => (s === 'you' ? 1 : -1);
-/** y of a spot this far (px) off the net on a side. */
-export const offNet = (s: Side, d: number) => NET + back(s) * d;
-export const sideOf = (y: number): Side => (y > NET ? 'you' : 'cpu');
+/** The way this side attacks: you hit to the right. */
+export const dirOf = (s: Side) => (s === 'you' ? 1 : -1);
 
-// Reaches, in px on the sand
-const REACH = 9;
-const DIVE = 15;
-export const BLOCK_WIDE = 4.8; // what the block clearly covers (the shaded sand)
-const FINGERS = 2.6; // and a little more each side that it might get a hand to
-const ACCEL = 20; // m/s²: sand is slow to get going in
-// Contact heights, in metres
-const DIG_Z = 1.1;
-const SET_Z = 2.35;
-const PASS_APEX = 5;
-const HIT_LOW = 2.95, HIT_HIGH = 3.35; // how high the hitter meets it: a better pass means a higher hit, and steeper shots
-const JUMP_UP = 0.33; // seconds from take-off to the top
-const JUMP_H = 0.8;
-/** Where a set can go along the net: left, middle, right. The middle one is quick and low. */
-export type Lane = 0 | 1 | 2;
-export const LANES = [52, 90, 128];
-const SET_APEX = [5.4, 4.2, 5.4];
-export const SET_OFF = 13; // px off the net
-const HIT_SPEED = 15; // m/s
-const OPEN_NET = 1.1; // and this much harder with no blocker in front of him...
-const TURN = 0.4; // a blocker has to turn round before he can dig anything (s)
-const ALONE = 0.05; // ...while the defender has the whole court to guess at (s slower to react)
-// Hitting: the ring closes while the aim holds still, and the defender starts to read it
-const WILD = 23, TIGHT = 7, SETTLE = 0.7;
-const READ_AFTER = 0.25, READ_OVER = 0.6;
-const NEW_AIM = 12; // moving the aim further than this (px) starts it over: a fake
-// Timing a pass: how far off (s) the tap can be
-export const PERFECT = 0.075, GOOD = 0.17;
-const TOO_SOON = 0.5; // a tap earlier than this is ignored
-// Blocking: the best moment to leave the sand is this long before their hit
-const JUMP_LEAD = 0.25, JUMP_FROM = 0.35;
-export const SHIFT = 14; // how far (px) you can slide your blocker off the hitter
-const SLIDE = 20; // px/s your blocker shuffles: the sand he covers sweeps about four times that
-const CPU_SHOWS = 0.75; // their hitter picks his spot this long before the hit
+// Where the ball should be at contact, from the player's feet: ahead (m) and up (m)
+const CONTACT: Record<Kind, { dx: number; z: number; reach: number }> = {
+  pass: { dx: 0.82, z: 1, reach: 0.8 },
+  set: { dx: 0.15, z: 2.25, reach: 1 },
+  spike: { dx: 0.4, z: 2.4, reach: 0.95 }, // z is from his feet, wherever they are
+  free: { dx: 0.82, z: 1, reach: 0.9 },
+};
+export const SPIKE_Z = 3.25; // the best height to hit it
+const JUMP_V = 5, JUMP_G = 13;
+export const JUMP_UP = JUMP_V / JUMP_G; // seconds from take-off to the top
+const JUMP_EARLY = 0.24; // press sooner than this before the right moment and he still waits this long
+const BLOCK_HAND = 2.15; // top of a blocker's hands above his feet
+export const PERFECT = 0.055, GOOD = 0.12; // how far off (s) the contact can be
+export const BUFFER = 0.2; // let go this much too soon and he still gets a hand to it
+const TOPSPIN = 17, ROLL_G = 19; // spikes dip, and so do rolls
+const ACCEL = 32;
+const SLIDE = 1.8; // your digger moves this much further than your finger
 
-export interface Athlete {
-  id: string; side: Side; role: 'dig' | 'block';
-  x: number; y: number; z: number;
-  reactAt: number; // sim time he starts moving to the ball
-  jumpAt: number | null;
-  downUntil: number; // on the sand after a dive
-  pose: string; poseUntil: number;
-  slide: Vec | null; // where a dive takes him
-  run: number; // distance run, for the stride
-  moving: boolean;
-  flip: boolean; // diving to his left
-  v: number; // how fast he's going, px/s
+export interface Skill { speed: number; react: number; fooled: number; dig: number; err: number; block: number; blockLag: number; sees: number; power: number; smart: number }
+export type Level = 'rookie' | 'pro' | 'allpro';
+// fooled: how long a roll shot freezes him (s); dig: how far (m) he can throw himself; err: timing error (s); block: how often he goes up; sees: how often he hits round your block
+export const LEVELS: Record<Level, Skill> = {
+  rookie: { speed: 3.9, react: 0.27, fooled: 0.46, dig: 0.15, err: 0.125, block: 0.3, blockLag: 0.14, sees: 0.15, power: 0.92, smart: 0.35 },
+  pro: { speed: 4.5, react: 0.22, fooled: 0.38, dig: 0.22, err: 0.09, block: 0.4, blockLag: 0.09, sees: 0.35, power: 1.04, smart: 0.65 },
+  allpro: { speed: 5, react: 0.17, fooled: 0.3, dig: 0.34, err: 0.065, block: 0.52, blockLag: 0.06, sees: 0.55, power: 1.14, smart: 0.9 },
+};
+const YOU: Skill = { speed: 4.6, react: 0.2, fooled: 0.36, dig: 0.3, err: 0.05, block: 0.6, blockLag: 0.14, sees: 0.4, power: 1, smart: 0.6 };
+
+export interface Player {
+  id: string; side: Side; role: 'back' | 'net';
+  x: number; z: number; vx: number; vz: number; air: boolean;
+  home: number; // how deep he waits, m from the net
+  reactAt: number; downUntil: number;
+  swung: boolean; // one swing a jump
+  pose: Pose; poseAt: number; poseUntil: number;
+  face: number; run: number;
 }
-
-export interface Ball extends P3 { vx: number; vy: number; vz: number }
-
-/** Where and when the ball can be hit after the set. */
-export interface Attack {
-  hitter: Athlete; tc: number; spot: P3;
-  setAt: number; // when the set left the setter's hands
-  jumped: boolean;
-  blocked: boolean; // is the other side's blocker going up?
-  aim: Vec | null; // where he's showing he'll hit it
-  anchor: Vec | null; held: number; // how long (s) he's shown that spot
-  choice: AttackChoice | null; faked: boolean; // the computer's hitter
-}
-
-/** Your swipe, in world terms. lane: for sets. */
-export interface Aim { x: number; y: number; lane: Lane }
-
-export interface Shot { v: { vx: number; vy: number; vz: number }; T: number; kind: 'hard' | 'over' | 'free' }
+export interface Ball { x: number; z: number; vx: number; vz: number; g: number }
+/** Who plays it next, how, and the best moment to do it. */
+export interface Plan { who: Player; kind: Kind; t: number; x: number; z: number; used: number }
+/** What comes off the hands. A hit goes down at `depth` metres into their court; an arc floats. */
+export type Shot = { type: 'hit'; depth: number } | { type: 'arc'; x: number; z: number; apex: number; g?: number };
 
 export type SimEvent =
-  | { type: 'touch'; kind: Touch; x: number; y: number; z: number; side: Side }
-  | { type: 'spike'; x: number; y: number; z: number; side: Side; label: string; read: number }
-  | { type: 'block' | 'net' | 'dive'; x: number; y: number; z: number; side: Side }
-  | { type: 'land'; x: number; y: number; z: number; side: Side; hard: boolean };
-
+  | { type: 'pass' | 'set' | 'free' | 'serve' | 'jump' | 'dive' | 'whiff' | 'net' | 'stuff' | 'touchblock'; x: number; z: number; side: Side; grade?: Grade }
+  | { type: 'spike'; x: number; z: number; side: Side; grade: Grade; roll: boolean; power: number }
+  | { type: 'land'; x: number; z: number; side: Side; hard: boolean };
 export interface RallyResult { winner: Side; title: string; detail: string }
 
-function gauss(): number {
-  return Math.sqrt(-2 * Math.log(1 - Math.random() * 0.999)) * Math.cos(Math.random() * Math.PI * 2);
-}
-/** A landing spot inside the ring, bunched toward the middle (like the football throws). */
-function scatter(to: Vec, r: number): Vec {
-  let a = 0, b = 0;
-  for (let i = 0; i < 12; i++) { a = gauss() * 0.5; b = gauss() * 0.5; if (a * a + b * b <= 1) break; }
-  const n = Math.max(1, Math.hypot(a, b));
-  return { x: to.x + (a / n) * r, y: to.y + (b / n) * r };
-}
+const bell = () => (Math.random() + Math.random() + Math.random() - 1.5) * 1.15; // about -1.7..1.7, mostly near 0
 
 export class Sim {
   t = 0;
-  phase: Phase = 'serve';
-  ball: Ball = { x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0 };
-  players: Athlete[] = [];
-  serving: Side = 'you';
-  server!: Athlete;
-  touches = 0; // by the side that has it
+  phase: 'serve' | 'rally' | 'dead' = 'serve';
+  ball: Ball = { x: 0, z: 1, vx: 0, vz: 0, g: G };
+  players: Player[] = [];
+  serving: Side = 'cpu';
+  server!: Player;
+  /** Spike practice: your partner tosses you a set, over and over. */
+  practice = false;
+  touches = 0;
   side: Side = 'you'; // who touched it last
-  last: Athlete | null = null; // nobody plays it twice in a row
-  chaser: Athlete | null = null; // who plays it next
-  attack: Attack | null = null;
+  last: Player | null = null;
+  plan: Plan | null = null;
   result: RallyResult | null = null;
   events: SimEvent[] = [];
-  crossings = 0; // times over the net this rally
-  skill: Record<Side, Skill> = { you: YOU, cpu: LEVELS.pro };
-  /** The computer plays this side's decisions (always the CPU's; yours in tests). */
-  brain: Record<Side, boolean> = { you: false, cpu: true };
-  /** Your aim right now, or null. released = you've let go: it's locked in. */
-  aim: Aim | null = null;
-  released = false;
-  /** How far you've slid your blocker to one side of their hitter, px. */
-  shift = 0;
-  /** How you timed this pass (null = no tap yet). */
-  grade: Grade | null = null;
-  /** How good the pass was (0..1): a good one makes the whole attack stronger. */
-  flow = 0.5;
-  private slid = 0; // where the slide has got to
-  private passedAt = -9; // when your last pass was played, for a tap that comes a hair late
-  lean = MID; // where the blocker is cheating toward
-  private wentWide = false; // crossed the net outside the antennas
-  private lastKind: Touch = 'serve';
-  private lastHard = false;
-  private blocked = false;
+  crossings = 0;
+  habit = 4.6; // how deep you've been hitting: their digger cheats that way
+  skill: Record<Side, Skill> = { you: YOU, cpu: LEVELS.rookie };
+  brain: Record<Side, boolean> = { you: false, cpu: true }; // the computer plays this side
+  /** Your finger is down (and where it's dragged to). */
+  holding = false;
+  drag: Drag = { dx: 0, dy: 0 };
+  private raw: Drag = { dx: 0, dy: 0 };
+  private base: Drag = { dx: 0, dy: 0 }; // where the finger was when this touch began
+  private slideFrom: number | null = null; // sliding your digger: how deep he was when you pressed
+  private queued: { until: number; drag: Drag; err: number } | null = null; // let go a little too soon
+  private jumpAt: number | null = null; // your jump, if you pressed too soon
+  hard = false; // the ball in the air was spiked
+  private lastKind: Kind | 'serve' | 'block' = 'serve';
+  private lastGrade: Grade = 'good';
+  private hitWall = false; // it touched the block / the net on the way
   private netted = false;
-  private serveAt = 0;
-  /** Where your last few attacks went: their defender starts leaning that way. */
-  habits: Vec[] = [];
+  private startAt = 0;
+  private ai = { err: 0, jump: 0, seen: false }; // the CPU's timing for the touch it's about to make
+  private blockAt: number | null = null; // when the CPU's blocker goes up
 
   // ---------- setup ----------
 
   start(serving: Side, serverIdx: number): void {
-    const mk = (id: string, side: Side, role: 'dig' | 'block', x: number, d: number): Athlete => ({
-      id, side, role, x, y: offNet(side, d), z: 0, reactAt: 0, jumpAt: null, downUntil: 0, pose: 'ready', poseUntil: 0, slide: null, run: 0, moving: false, flip: false, v: 0,
+    const mk = (id: string, side: Side, role: 'back' | 'net', d: number): Player => ({
+      id, side, role, x: -dirOf(side) * d, z: 0, vx: 0, vz: 0, air: false, home: 4.6, reactAt: 0, downUntil: 0, swung: false, pose: 'ready', poseAt: 0, poseUntil: 0, face: dirOf(side), run: 0,
     });
     this.t = 0;
     this.phase = 'serve';
-    this.players = [mk('a1', 'you', 'dig', 62, 72), mk('a2', 'you', 'block', 118, 68), mk('b1', 'cpu', 'block', 62, 68), mk('b2', 'cpu', 'dig', 118, 72)];
+    this.players = [mk('a1', 'you', 'back', 4.8), mk('a2', 'you', 'net', 3), mk('b1', 'cpu', 'net', 3), mk('b2', 'cpu', 'back', 4.8)];
     this.serving = this.side = serving;
-    this.server = this.team(serving)[serverIdx % 2];
-    this.server.x = serverIdx % 2 ? 112 : 68;
-    this.server.y = offNet(serving, 113);
     this.touches = 0;
-    this.last = this.chaser = this.attack = this.result = null;
-    this.wentWide = this.blocked = this.netted = this.lastHard = false;
+    this.last = this.plan = this.result = null;
+    this.queued = this.jumpAt = this.blockAt = this.slideFrom = null;
+    this.hard = this.hitWall = this.netted = false;
     this.lastKind = 'serve';
     this.crossings = 0;
-    this.shift = this.slid = 0;
-    this.grade = null;
-    this.flow = 0.5;
-    this.passedAt = -9;
-    this.lean = MID;
-    this.clearAim();
-    this.serveAt = 0.8;
+    this.events = [];
+    if (this.practice) {
+      this.side = 'you';
+      this.server = this.players[1];
+      this.server.x = -2.1;
+      this.players[0].x = -4.2;
+      this.players[2].x = 0.6;
+      this.startAt = 0.7;
+    } else {
+      this.server = this.team(serving)[serverIdx % 2];
+      this.server.x = -dirOf(serving) * (HALF + 0.5);
+      this.startAt = 0.7;
+    }
+    this.stance();
     this.holdBall();
   }
 
-  team(s: Side): Athlete[] { return this.players.filter((p) => p.side === s); }
-  mate(p: Athlete): Athlete { return this.players.find((q) => q.side === p.side && q !== p)!; }
-  clearAim(): void { this.aim = null; this.released = false; }
-  /** Your blocker: the one you control while they have the ball. */
-  get blocker(): Athlete { return this.players[1]; }
+  team(s: Side): Player[] { return this.players.filter((p) => p.side === s); }
+  mate(p: Player): Player { return this.players.find((q) => q.side === p.side && q !== p)!; }
+  get blocker(): Player { return this.players[1]; }
+  get digger(): Player { return this.players[0]; }
 
-  private holdBall(): void {
-    const s = this.server, b = this.ball;
-    b.x = s.x + 4; b.y = s.y; b.z = 1.2; b.vx = b.vy = b.vz = 0;
-  }
-
-  // ---------- who's in control ----------
-
-  /** How many touches the side playing it next has used. */
-  get used(): number { return this.chaser && this.chaser.side === this.side ? this.touches : 0; }
-
-  /** What your finger does right now. */
-  get control(): Control {
-    if (this.phase !== 'rally') return 'none';
-    if (this.chaser?.side === 'you') return (['pass', 'set', 'spike'] as const)[Math.min(this.used, 2)];
-    return this.chaser ? 'block' : 'none';
-  }
-  /** Which of your players that is. */
-  get active(): Athlete | null {
-    const c = this.control;
-    return c === 'block' ? this.blocker : c === 'none' ? null : this.chaser;
-  }
+  private holdBall(): void { const s = this.server; Object.assign(this.ball, { x: s.x + s.face * 0.35, z: this.practice ? 1.5 : 1.2, vx: 0, vz: 0, g: G }); }
+  /** The CPU's defender picks a depth for this rally: look where he's standing. */
+  private stance(): void { for (const p of this.players) p.home = p.role !== 'back' ? 4.6 : p.side === 'cpu' ? this.guess() : 4.7; }
+  private guess(): number { return clamp(lerp(rand(3.3, 6.1), this.habit, this.skill.cpu.smart * 0.7), 3, 6.3); }
 
   // ---------- ball flight ----------
 
-  at(t: number): P3 {
-    const b = this.ball;
-    return { x: b.x + b.vx * t, y: b.y + b.vy * t, z: b.z + b.vz * t - 0.5 * G * t * t };
-  }
-  /** Seconds until the ball comes down through a height (null if it never gets that high). */
-  timeTo(z: number): number | null {
-    const { vz, z: z0 } = this.ball, d = vz * vz + 2 * G * (z0 - z);
+  at(t: number, b: Ball = this.ball): { x: number; z: number } { return { x: b.x + b.vx * t, z: b.z + b.vz * t - 0.5 * b.g * t * t }; }
+  /** Seconds until it comes down through a height (null if it won't). */
+  timeDown(z: number, b: Ball = this.ball): number | null {
+    const d = b.vz * b.vz + 2 * b.g * (b.z - z);
     if (d < 0) return null;
-    const t = (vz + Math.sqrt(d)) / G;
+    const t = (b.vz + Math.sqrt(d)) / b.g;
     return t >= 0 ? t : null;
   }
-
-  private launch(v: { vx: number; vy: number; vz: number }): void { Object.assign(this.ball, v); }
-
-  /** A soft arc that peaks at `apex` metres and comes down through (x, y) at height z. */
-  private arc(to: Vec, z: number, apex: number, b: P3 = this.ball): { vx: number; vy: number; vz: number } {
-    const top = Math.max(apex, b.z + 0.3, z + 0.2);
-    const vz = Math.sqrt(2 * G * (top - b.z)), T = vz / G + Math.sqrt((2 * (top - z)) / G);
-    return { vx: (to.x - b.x) / T, vy: (to.y - b.y) / T, vz };
+  private arc(from: { x: number; z: number }, x: number, z: number, apex: number, g = G): Ball {
+    const top = Math.max(apex, from.z + 0.25, z + 0.15), vz = Math.sqrt(2 * g * (top - from.z)), T = vz / g + Math.sqrt((2 * (top - z)) / g);
+    return { ...from, vx: (x - from.x) / T, vz, g };
   }
+  private line(from: { x: number; z: number }, dir: number, depth: number, speed: number): Ball {
+    const x = dir * depth, T = Math.hypot(x - from.x, from.z) / speed;
+    return { ...from, vx: (x - from.x) / T, vz: (BALL_R - from.z + 0.5 * TOPSPIN * T * T) / T, g: TOPSPIN };
+  }
+  private overNet(b: Ball): number { const t = -b.x / b.vx; return t > 0 ? this.at(t, b).z : 9; }
 
-  /**
-   * A hit from the ball's spot down to the sand: as fast as asked, unless it has to
-   * loop to clear the net (or the block), which is why sharp angles come off slower.
-   */
-  shot(from: P3, to: Vec, speed: number, clearNet: number, blockY: number | null): { v: { vx: number; vy: number; vz: number }; T: number } {
-    let T = dist(from, to) / M / speed;
-    const need = (planeY: number, z: number) => {
-      const s = clamp((planeY - from.y) / (to.y - from.y || 1), 0.02, 0.98);
-      T = Math.max(T, Math.sqrt(Math.max(0, z - from.z * (1 - s)) / (0.5 * G * s * (1 - s))));
-    };
-    need(NET, clearNet);
-    if (blockY !== null) need(blockY, 3.4);
-    return { v: { vx: (to.x - from.x) / T, vy: (to.y - from.y) / T, vz: (0.5 * G * T * T - from.z) / T }, T };
-  }
+  // ---------- turning a drag into a shot ----------
 
-  /** The other side's blocker, if he's up at the net in front of this spot. */
-  blockerOn(side: Side): Athlete | null {
-    const b = this.team(other(side)).find((p) => p.role === 'block')!;
-    return this.attack?.blocked !== false && Math.abs(b.y - NET) < 16 && this.t >= b.downUntil ? b : null;
+  /** The steepest hit that still clears the net from here. Higher contact = steeper. */
+  steepest(from: { x: number; z: number }, dir: number, speed: number): number | null {
+    for (let d = 1.6; d <= HALF; d += 0.15) if (this.overNet(this.line(from, dir, d, speed)) > NET_TOP + BALL_R + 0.03) return d;
+    return null;
   }
-  private get hitZ(): number { return lerp(HIT_LOW, HIT_HIGH, this.flow); }
-  /** Is that blocker actually in front of the hitter? If not, he can swing freely. */
-  facing(side: Side): boolean { const b = this.blockerOn(side), a = this.attack; return !!b && !!a && Math.abs(b.x - a.spot.x) < 13; }
-  /** Would a hard hit on this line go into the block? */
-  intoBlock(from: P3, to: Vec, b: Athlete | null, margin = 0): boolean {
-    if (!b) return false;
-    const s = (b.y - from.y) / (to.y - from.y || 1);
-    return s > 0 && s < 1 && Math.abs(lerp(from.x, to.x, s) - b.x) < BLOCK_WIDE + margin;
-  }
+  /** How hard a spike goes: height is power. */
+  private speedFrom(z: number, s: Skill): number { return lerp(12, 19, clamp((z - 2.6) / 0.75, 0, 1)) * s.power; }
 
-  // ---------- how accurate each touch is ----------
-
-  /** Ring size (px) for the next touch: hard balls and full-stretch digs spray, sitters don't. */
-  spread(kind: Touch, p: Athlete, stretch = this.stretchOf(p)): number {
-    const k = this.skill[p.side].spread, v = Math.hypot(this.ball.vx, this.ball.vy) / M;
-    if (kind === 'serve') return 7; // a serve just starts the rally
-    if (kind === 'pass') return (6 + Math.max(0, v - 8) * 1.1 + stretch * 11) * k;
-    if (kind === 'set') return (3 + stretch * 9 + (1 - this.flow) * 6) * k;
-    return this.attack ? this.hitRing() : 14 * k;
-  }
-  /** How far off the hit can land: it tightens the longer the aim holds still. */
-  hitRing(): number {
-    const a = this.attack!;
-    return lerp(WILD, TIGHT, clamp(a.held / SETTLE, 0, 1)) * this.skill[a.hitter.side].spread * lerp(1.25, 0.8, this.flow);
-  }
-  hitRingOr(r: number): number { return this.attack ? this.hitRing() : r; }
-  /** How well (0..1) the defense has read where this hit is going. */
-  get readOn(): number { return this.attack ? clamp((this.attack.held - READ_AFTER) / READ_OVER, 0, 1) : 0; }
-  /** 0 = he's comfortably there, 1 = he only gets there with a dive. */
-  stretchOf(p: Athlete): number {
-    const spot = this.playSpot(p, this.used), left = Math.max(0.01, spot.t - Math.max(0, p.reactAt - this.t));
-    return clamp((dist(p, spot) - REACH * 0.6) / (this.pace(p.side) * left) - 0.45, 0, 1);
-  }
-
-  setAim(s: Side, lane: Lane): Aim { return { x: LANES[lane], y: offNet(s, SET_OFF), lane }; }
-
-  /** Where you'd be sending it if you don't aim at all. */
-  defaultAim(kind: Touch): Aim {
-    const p = this.chaser ?? this.blocker;
-    if (kind === 'pass') return { x: MID, y: offNet(p.side, 26), lane: 1 };
-    if (kind === 'set') return this.setAim(p.side, this.mate(p).x < MID ? 0 : 2);
-    return { x: MID, y: offNet(other(p.side), 84), lane: 1 };
-  }
-
-  /** Where the next touch will happen, as things stand. */
-  meet(): P3 {
-    if (this.attack) return this.attack.spot;
-    return this.chaser ? this.playSpot(this.chaser, this.used) : this.ball;
-  }
-  /** The flight an aim would give (for the dotted arc): where from, how it's hit, how long it takes. */
-  preview(aim: Aim): { from: P3; v: { vx: number; vy: number; vz: number }; T: number; to: P3; kind: Shot['kind'] | 'arc' } {
-    const from = this.meet();
-    if (this.control === 'set') {
-      const to = { x: aim.x, y: aim.y, z: this.hitZ }, v = this.arc(to, to.z, SET_APEX[aim.lane], from);
-      return { from, v, T: dist(from, to) < 0.5 ? 1 : Math.abs(v.vx) > 1 ? (to.x - from.x) / v.vx : (to.y - from.y) / v.vy, to, kind: 'arc' };
+  /** What a drag means for this touch. The ball goes the way you drag. */
+  shotFor(kind: Kind, drag: Drag | null, from: { x: number; z: number }, side: Side): Shot {
+    const dir = dirOf(side), far = !drag || Math.hypot(drag.dx, drag.dy) < 8, dx = far ? 0 : drag!.dx * dir, dy = far ? 0 : drag!.dy;
+    if (kind === 'spike') {
+      const min = this.steepest(from, dir, this.speedFrom(from.z, this.skill[side])), ang = far ? -32 : (Math.atan2(dy, dx) * 180) / Math.PI;
+      if ((ang > 12 && ang < 180 && !far) || min === null) return { type: 'arc', x: dir * clamp(far ? 4.8 : 1.2 + Math.max(0, dx) * 0.06, 1.3, HALF - 0.4), z: BALL_R, apex: Math.max(from.z + 0.4, 3.6), g: ROLL_G };
+      return { type: 'hit', depth: lerp(min, HALF + 0.05, clamp(((ang < -90 || ang > 90 ? -90 : ang) + 85) / 85, 0, 1)) };
     }
-    const s = this.attack ? this.planSpike(from, aim, 'you') : { ...this.shot(from, aim, 7.5, NET_TOP + 0.4, null), kind: 'free' as const };
-    return { from, v: s.v, T: s.T, to: { ...aim, z: 0 }, kind: s.kind };
+    if (kind === 'free') return { type: 'arc', x: dir * clamp(4.6 + dx * 0.03, 1.5, HALF - 0.3), z: BALL_R, apex: clamp(4.4 + dy * 0.02, 3.4, 7) };
+    // pass: to your partner by the net; set: up for the hit. Drag forward / back moves it, up / down makes it higher / lower
+    let x = (kind === 'pass' ? -2 : -1.1) + dx * 0.045;
+    if (x > 0.5) return { type: 'arc', x: dir * clamp(x, 1.6, HALF - 0.4), z: BALL_R, apex: clamp(4.2 + dy * 0.03, 3.4, 7) }; // over on two!
+    x = clamp(x, -5.5, -0.75);
+    return { type: 'arc', x: dir * x, z: kind === 'pass' ? CONTACT.set.z : SPIKE_Z, apex: clamp((kind === 'pass' ? 4.35 : 4.6) + dy * 0.035, 3.9, 8) };
+  }
+  flight(from: { x: number; z: number }, shot: Shot, side: Side, speed = this.speedFrom(from.z, this.skill[side])): Ball {
+    return shot.type === 'hit' ? this.line(from, dirOf(side), shot.depth, speed) : this.arc(from, shot.x, shot.z, shot.apex, shot.g);
   }
 
-  // ---------- your timing ----------
+  // ---------- your finger ----------
 
-  /** Seconds until the ball reaches whoever plays it next. */
-  get due(): number { return this.chaser ? this.playSpot(this.chaser, this.used).t : 9; }
-
-  /** Your tap as a pass arrives: the first one counts. Null if it wasn't for a pass. */
-  tap(): Grade | null {
-    if (this.grade) return null;
-    if (this.control === 'pass') {
-      const e = this.due;
-      if (e > TOO_SOON) return null;
-      return (this.grade = e <= PERFECT ? 'perfect' : e <= GOOD ? 'good' : 'early');
-    }
-    const late = this.t - this.passedAt; // it has just left his arms: let it count
-    if (this.control !== 'set' || late > GOOD) return null;
-    this.grade = late <= PERFECT ? 'perfect' : 'good';
-    this.passYours(false);
-    this.assign();
-    return this.grade;
+  /** What pressing does right now. */
+  get mode(): 'hit' | 'spike' | 'block' | 'wait' {
+    const p = this.plan;
+    if (this.phase !== 'rally' || !p) return 'wait';
+    if (p.who.side === 'you') return p.kind === 'spike' ? 'spike' : 'hit';
+    return p.kind === 'spike' ? 'block' : 'wait';
+  }
+  press(): void {
+    this.holding = true;
+    this.raw = this.base = this.drag = { dx: 0, dy: 0 };
+    this.queued = null;
+    const p = this.plan;
+    if (this.mode === 'spike' && !p!.who.air) this.jumpAt = Math.max(this.t, p!.t - JUMP_UP - JUMP_EARLY);
+    else if (this.mode === 'block' && p!.t - this.t < 0.7) this.leap(this.blocker, -0.5);
+    else if (this.mode === 'block' || this.mode === 'wait') this.slideFrom = this.digger.home;
+  }
+  /** The finger moved. */
+  move(dx: number, dy: number): void {
+    this.raw = { dx, dy };
+    this.drag = { dx: dx - this.base.dx, dy: dy - this.base.dy };
+    if (this.slideFrom !== null) this.digger.home = clamp(this.slideFrom - (this.drag.dx * SLIDE) / PX, 1.8, 6.7);
+  }
+  /** Your hitter is up and hasn't swung: the moment to aim. */
+  get hanging(): boolean { return this.mode === 'spike' && this.plan!.who.air && !this.plan!.who.swung; }
+  get sliding(): boolean { return this.slideFrom !== null; }
+  release(): void {
+    if (!this.holding) return;
+    this.holding = false;
+    if (this.slideFrom !== null) { this.slideFrom = null; return; }
+    const p = this.plan, m = this.mode;
+    if (!p || (m !== 'hit' && m !== 'spike')) return;
+    if (m === 'spike' && !p.who.air) { if (this.jumpAt !== null && p.t - this.t > BUFFER) this.queued = { until: p.t + 0.02, drag: this.drag, err: 0.14 }; return; } // a tap: he jumps, and swings when it comes
+    if (this.swingNow(p, this.drag, p.t - this.t)) return;
+    if (p.t - this.t <= BUFFER || m === 'spike') this.queued = { until: this.t + BUFFER, drag: this.drag, err: p.t - this.t };
   }
 
-  /** Seconds until the best moment for your blocker to jump (null if there's nothing to block). */
-  get jumpIn(): number | null {
-    const a = this.attack;
-    return a && a.hitter.side === 'cpu' && this.blocker.jumpAt === null && this.t < a.tc ? a.tc - JUMP_LEAD - this.t : null;
-  }
-  /** You let go: he jumps, if their hit is near enough. */
-  jumpBlock(): boolean {
-    const left = this.jumpIn;
-    if (left === null || left > JUMP_FROM || this.t < this.blocker.downUntil) return false;
-    this.jump(this.blocker, 'block');
+  /** Tries to hit it this instant. */
+  private swingNow(p: Plan, drag: Drag | null, err: number): boolean {
+    if (!this.reaches(p)) return false;
+    this.strike(p, null, drag, err);
     return true;
   }
-
-  // ---------- the touches ----------
-
-  serve(to: Vec): void {
-    if (this.phase !== 'serve') return;
-    const s = this.server, r = this.spread('serve', s), t = scatter(to, r);
-    this.ball.x = s.x; this.ball.y = s.y - back(s.side) * 3; this.ball.z = 2.6;
-    this.launch(this.shot(this.ball, t, 12.5, NET_TOP + rand(0.12, 0.5), null).v);
-    this.phase = 'rally';
-    this.setPose(s, 'hit', 0.35);
-    this.lastKind = 'serve';
-    this.events.push({ type: 'touch', kind: 'serve', x: this.ball.x, y: this.ball.y, z: 2.6, side: s.side });
-    this.side = s.side;
-    this.last = s;
-    this.touches = 3; // a serve has to go over
-    this.clearAim();
-    this.assign();
+  /** Is the ball within reach of the hands that want it? */
+  private reaches(p: Plan): boolean {
+    const c = CONTACT[p.kind], w = p.who, b = this.ball, dir = dirOf(w.side);
+    if (this.t < w.downUntil || (p.kind === 'spike' && (!w.air || w.swung))) return false;
+    if (b.x * dir > 0.35) return false; // still on their side
+    const dx = b.x - (w.x + dir * c.dx), z = p.kind === 'spike' ? w.z + c.z : p.z, dz = b.z - z;
+    if (Math.hypot(dx, dz) <= c.reach) return true;
+    return p.kind !== 'spike' && b.z < 1.25 && Math.abs(dx) <= c.reach + this.skill[w.side].dig; // full stretch
   }
 
-  private playBall(p: Athlete, dive: boolean): void {
-    const kind = (['pass', 'set', 'spike'] as const)[Math.min(this.used, 2)], b = this.ball;
-    const mine = p.side === 'you' && !this.brain.you, aimed = mine ? this.aim : null;
-    const lazy = mine && !aimed && kind !== 'pass' ? 1.35 : 1; // no aim from you: it goes up, but it's sloppier
-    const stretch = dive ? 1 : kind === 'set' && b.z < 1.7 ? 0.5 : 0.1;
-    const vIn = Math.hypot(b.vx, b.vy) / M, hardIn = vIn > 13;
-    const care = !mine || kind !== 'pass' ? 1 : this.grade === 'perfect' ? 0 : this.grade === 'good' ? 0.6 : 1.7;
-    if (kind === 'pass' && Math.random() < (vIn - 12) * (dive ? 0.07 : 0.035) * care) { this.shank(p, dive); return; }
-    const r = this.spread(kind, p, stretch) * lazy;
-    this.count(p);
-    if (kind === 'spike') { // the third touch without a jump: just get it over
-      const t = scatter(aimed ?? this.defaultAim('spike'), r * 1.3);
-      this.launch(this.shot(b, t, 7.5, NET_TOP + rand(0.1, 0.8), null).v);
-      this.setPose(p, dive ? 'dive' : b.z > 1.6 ? 'set' : 'bump', dive ? 0.8 : 0.3);
-    } else if (kind === 'set') {
-      const a = aimed ?? (this.brain[p.side] ? this.setAim(p.side, chooseSet(this, p)) : this.defaultAim('set')), t = scatter(a, r);
-      this.launch(this.arc(t, this.hitZ, SET_APEX[a.lane]));
-      this.setPose(p, dive ? 'dive' : b.z > 1.6 ? 'set' : 'bump', dive ? 0.8 : 0.35);
-    } else {
-      if (mine) { this.passedAt = this.t; this.passYours(dive); }
-      else {
-        this.flow = clamp(rand(0.25, 1) - (hardIn ? 0.25 : 0), 0, 1);
-        const t = scatter({ ...this.defaultAim('pass'), x: rand(58, 122) }, r);
-        this.leanTo(t.x);
-        this.launch(this.arc(t, SET_Z, dive ? 4 : hardIn ? 4.6 : PASS_APEX));
+  // ---------- contact ----------
+
+  private strike(p: Plan, shot: Shot | null, drag: Drag | null, err: number): void {
+    const w = p.who, b = this.ball, dir = dirOf(w.side), sk = this.skill[w.side], vIn = Math.hypot(b.vx, b.vz), from = { x: b.x, z: b.z };
+    const stretch = p.kind !== 'spike' && Math.abs(b.x - (w.x + dir * CONTACT[p.kind].dx)) > CONTACT[p.kind].reach;
+    const ease = this.hard && p.used === 0 ? 1.4 : 1; // digging a spike: more forgiving, or nobody would
+    let off = Math.abs(err) / ease;
+    if (p.kind === 'spike') off = Math.max(Math.hypot(b.x - (w.x + dir * CONTACT.spike.dx), b.z - (w.z + CONTACT.spike.z)) * 0.17, (SPIKE_Z - b.z) * 0.26); // out of position or too low
+    if (stretch) off = Math.max(off, 0.1);
+    const grade: Grade = off <= PERFECT ? 'perfect' : off <= GOOD ? 'good' : err > 0 ? 'early' : 'late', poor = grade === 'early' || grade === 'late';
+    let s = shot ?? this.shotFor(p.kind, drag, from, w.side);
+    this.touches = p.used + 1;
+    this.side = w.side;
+    this.last = w;
+    this.lastKind = p.kind;
+    this.lastGrade = grade;
+    this.hitWall = this.netted = false;
+    this.queued = this.jumpAt = null;
+    if (p.kind === 'spike') {
+      const speed = this.speedFrom(from.z, sk) * (poor ? 0.85 : 1), roll = s.type === 'arc';
+      const miss = bell() * (grade === 'perfect' ? 0.12 : grade === 'good' ? 0.35 : 0.9);
+      if (s.type === 'hit') { // only a mistimed one finds the tape
+        const min = this.steepest(from, dir, speed) ?? HALF;
+        s = { type: 'hit', depth: poor ? Math.max(1, s.depth + miss - (Math.random() < 0.3 ? 1.5 : 0)) : Math.max(min, s.depth + miss) };
       }
-      this.setPose(p, dive ? 'dive' : 'bump', dive ? 0.8 : 0.35);
+      else s = { ...s, x: s.x + miss * 0.7 };
+      Object.assign(b, this.flight(from, s, w.side, speed));
+      if (w.side === 'you') this.habit = lerp(this.habit, Math.abs(this.at(this.timeDown(BALL_R) ?? 0).x), 0.4);
+      this.hard = !roll;
+      w.swung = true;
+      this.pose(w, 'swing', 0.4);
+      this.events.push({ type: 'spike', ...from, side: w.side, grade, roll, power: speed });
+    } else {
+      const wild = (grade === 'perfect' ? 0.1 : grade === 'good' ? 0.45 : 1.2) + (p.kind === 'set' ? Math.max(0, Math.abs(from.x) - 2.8) * 0.15 : 0) + // a long set is a hard set
+         (this.hard ? clamp((vIn - 10) * 0.07, 0, 0.7) : 0) + (stretch ? 0.4 : 0);
+      if (s.type === 'arc') s = { ...s, x: s.x + bell() * wild, apex: Math.max(b.z + 0.6, s.apex * (grade === 'perfect' ? 1 : grade === 'good' ? rand(0.92, 1.02) : rand(0.66, 0.9))) };
+      Object.assign(b, this.flight(from, s, w.side));
+      this.hard = false;
+      if (stretch) { w.downUntil = this.t + 0.65; w.vx = Math.sign(b.x - w.x) * 3; this.pose(w, 'dive', 0.8); this.events.push({ type: 'dive', x: w.x, z: 0, side: w.side }); }
+      else this.pose(w, p.kind === 'set' && p.z > 1.8 ? 'set' : 'bump', 0.32);
+      this.events.push({ type: p.kind, ...from, side: w.side, grade });
     }
-    if (dive) { p.downUntil = this.t + 0.7; this.events.push({ type: 'dive', x: p.x, y: p.y, z: 0, side: p.side }); }
-    this.lastKind = kind;
-    this.lastHard = false;
-    this.events.push({ type: 'touch', kind, x: b.x, y: b.y, z: b.z, side: p.side });
-    this.clearAim();
+    if (p.kind === 'set' && w.side === 'you') this.players[3].home = this.guess();
     this.assign();
+    if (this.practice && w.side === 'cpu') this.finish('cpu', 'DUG!', 'HIT IT WHERE THEY AREN\'T');
   }
 
-  /** Their blocker cheats toward the side the pass went. */
-  private leanTo(x: number): void {
-    const side = x < MID - 13 ? LANES[0] + 6 : x > MID + 13 ? LANES[2] - 6 : MID;
-    this.lean = Math.random() < 0.8 ? side : LANES[Math.floor(Math.random() * 3)];
-  }
-
-  /**
-   * Your pass. Well timed, it floats up right by the net, the hit is higher and harder, and
-   * their blocker has to guess a side. Badly timed, it's low and goes somewhere near your partner.
-   */
-  private passYours(dive: boolean): void {
-    this.flow = this.grade === 'perfect' ? 1 : this.grade === 'good' ? 0.6 : 0.15;
-    const g = this.grade, p = this.last!, clean = g === 'perfect', ok = clean || g === 'good', far = dive ? 6 : 0;
-    const t = scatter({ x: lerp(p.x, MID, clean ? 0.8 : 0.6), y: offNet('you', clean ? 22 : ok ? 28 : 44) }, (clean ? 3 : ok ? 9 : 20) + far);
-    t.x = clamp(t.x, COURT.l - 8, COURT.r + 8);
-    t.y = Math.max(t.y, NET + 9);
-    // a perfect pass could go anywhere, so he has to guess a side; off a bad one he can just stay home
-    if (clean) this.lean = Math.random() < 0.5 ? LANES[0] + 6 : LANES[2] - 6; else if (ok) this.leanTo(t.x); else this.lean = MID;
-    this.launch(this.arc(t, SET_Z, clean ? 5.4 : ok ? 5 : 4));
-  }
-
-  /** Too hot to handle: it flies off his arms. His partner may still run it down. */
-  private shank(p: Athlete, dive: boolean): void {
-    const b = this.ball, a = rand(-1.3, 1.3);
-    this.count(p);
-    this.launch({ vx: Math.sin(a) * rand(50, 90), vy: back(p.side) * Math.cos(a) * rand(40, 90), vz: rand(3, 6) });
-    this.setPose(p, dive ? 'dive' : 'bump', dive ? 0.8 : 0.35);
-    if (dive) p.downUntil = this.t + 0.7;
-    this.lastKind = 'pass';
-    this.lastHard = false;
-    this.events.push({ type: 'touch', kind: 'pass', x: b.x, y: b.y, z: b.z, side: p.side });
-    this.clearAim();
-    this.assign();
-  }
-
-  /** The hit you'd get by letting go now: hard into open sand, or looped over the block. */
-  planSpike(from: P3, to: Vec, side: Side, force?: 'hard' | 'over'): Shot {
-    const b = this.blockerOn(side);
-    if (b && (force ? force === 'over' : this.intoBlock(from, to, b))) return { ...this.shot(from, to, 9, NET_TOP + 0.2, b.y), kind: 'over' };
-    return { ...this.shot(from, to, HIT_SPEED * this.skill[side].power * lerp(0.72, 1.14, this.flow) * (this.facing(side) ? 1 : OPEN_NET), NET_TOP + 0.13, null), kind: 'hard' };
-  }
-
-  private swing(a: Attack): void {
-    const p = a.hitter, b = this.ball, mine = p.side === 'you' && !this.brain.you, from = { x: b.x, y: b.y, z: b.z };
-    this.alone = !this.facing(p.side);
-    const r = this.hitRing(), read = this.readOn, to = mine ? this.aim : (a.choice ??= chooseAttack(this, a)).to;
-    let label = 'FREE BALL';
-    this.count(p);
-    if (!to) this.launch(this.shot(from, scatter(this.defaultAim('spike'), 14), 7.5, NET_TOP + 0.4, null).v);
-    else {
-      const kind = this.planSpike(from, to, p.side, a.choice?.kind).kind as 'hard' | 'over', t = scatter(to, r);
-      this.launch(this.planSpike(from, t, p.side, kind).v);
-      if (p.side === 'you') this.habits = [...this.habits, t].slice(-5);
-      label = kind === 'over' ? 'OVER THE BLOCK' : shotName(from, to, p.side);
-      this.lastHard = kind === 'hard';
-    }
-    this.lastKind = 'spike';
-    this.setPose(p, 'hit', 0.3);
-    this.events.push({ type: 'spike', ...from, side: p.side, label, read });
-    this.lastLabel = label;
-    this.attack = null;
-    this.clearAim();
-    this.assign();
-  }
-
-  /** Follows what the hitter is showing, and for how long. */
-  private showAim(dt: number): void {
-    const a = this.attack;
-    if (!a) return;
-    const mine = a.hitter.side === 'you' && !this.brain.you, left = a.tc - this.t;
-    if (!mine) {
-      if (!a.choice && left < CPU_SHOWS) a.choice = chooseAttack(this, a);
-      if (a.choice && !a.faked && left < 0.32) { a.faked = true; const me = this.skill[a.hitter.side], shut = a.choice.kind === 'hard' && this.intoBlock(a.spot, a.choice.to, this.blockerOn(a.hitter.side)); if (Math.random() < (shut ? me.sees : me.fakes)) a.choice = chooseAttack(this, a); }
-    }
-    a.aim = mine ? this.aim : a.choice?.to ?? null;
-    if (!a.aim) { a.anchor = null; a.held = 0; return; }
-    if (!a.anchor || dist(a.anchor, a.aim) > NEW_AIM) { a.anchor = { x: a.aim.x, y: a.aim.y }; a.held = 0; }
-    if (!(mine && this.released)) a.held += dt; // let go and it's locked: no tighter, but nothing more to read
-  }
-  private lastLabel = '';
-  private alone = false; // that hit had no blocker in front of it
-
-  private count(p: Athlete): void {
-    this.touches = this.used + 1;
-    this.side = p.side;
-    this.last = p;
-    this.blocked = this.netted = this.wentWide = false;
-  }
-
-  /** Is this flight going over? One that would only drop into the net still belongs to whoever hit it. */
-  private clearsNet(): boolean {
-    const b = this.ball, end = this.timeTo(0) ?? 0;
-    if (sideOf(this.at(end).y) === this.side) return false;
-    if (sideOf(b.y) !== this.side) return true; // already there
-    return this.at((NET - b.y) / b.vy).z >= NET_TOP;
-  }
-
-  /** The ball has a new flight: who plays it next? */
+  /** The ball has a new flight: who plays it next, and when? */
   private assign(): void {
-    const cross = this.clearsNet(), to = cross ? other(this.side) : this.side;
-    this.attack = null;
-    if (cross) { this.shift = this.slid = 0; this.grade = null; this.flow = 0.5; }
-    if (!cross && this.touches >= 3) { this.chaser = null; return; }
-    const can = this.team(to).filter((p) => cross || p !== this.last);
-    for (const p of this.team(to)) p.reactAt = this.t + (cross ? (this.lastKind === 'spike' ? this.skill[to].react + (p.role === 'block' ? TURN : this.alone ? ALONE : 0) : this.skill[to].react * 0.6) : 0.05);
-    const slack = (p: Athlete) => { const s = this.playSpot(p, cross ? 0 : this.touches); return s.t - Math.max(0, p.downUntil - this.t) - Math.max(0, p.jumpAt !== null ? 0.4 : 0) - this.runTime(p, dist(p, s), this.pace(to)); };
-    this.chaser = can.length < 2 ? can[0] : slack(can[0]) > slack(can[1]) ? can[0] : can[1];
-    if (!cross && this.touches === 2) { // it's been set: line up the attack
-      const tc = this.timeTo(this.hitZ);
-      if (tc !== null && this.ball.vz > 0) this.attack = { hitter: this.chaser, tc: this.t + tc, setAt: this.t, spot: this.at(tc), jumped: false, blocked: (this.chaser.side === 'cpu' && !this.brain.you) || Math.random() < this.skill[other(this.chaser.side)].jumps, aim: null, anchor: null, held: 0, choice: null, faked: false };
+    const b = this.ball, end = this.timeDown(BALL_R) ?? 0, here: Side = b.x < 0 ? 'you' : 'cpu', tn = b.vx ? -b.x / b.vx : -1;
+    const over = tn > 0 && tn < end && this.at(tn).z >= NET_TOP, to = over ? other(here) : here, fresh = to !== this.side, used = fresh ? 0 : this.touches;
+    this.plan = null;
+    this.blockAt = null;
+    this.ai = { err: bell() * this.skill[to].err, jump: bell() * 0.03, seen: false };
+    this.base = this.raw;
+    this.drag = { dx: 0, dy: 0 };
+    if (to === 'you') this.slideFrom = null; // a finger that was moving your digger is now ready to dig
+    if (used >= 3) return;
+    let best = -Infinity;
+    for (const w of this.team(to)) {
+      if (!fresh && w === this.last) continue;
+      w.reactAt = this.t + (!fresh ? 0.04 : (this.lastKind === 'spike' && !this.hard && !this.hitWall) || this.lastKind === 'block' ? this.skill[to].fooled : this.skill[to].react);
+      const p = this.planFor(w, used), run = Math.abs(p.x - dirOf(to) * CONTACT[p.kind].dx - w.x) / this.skill[to].speed;
+      const slack = p.t - this.t - run - Math.max(0, w.downUntil - this.t) - (w.air ? 0.5 : 0) - (w.role === 'net' && fresh ? 0.25 : 0);
+      if (slack > best) { best = slack; this.plan = p; }
     }
+    if (this.plan && this.brain[to] && fresh && Math.abs(this.at(this.timeDown(BALL_R) ?? 0).x) > HALF + 0.35) this.plan = null; // the CPU lets it go out
   }
 
-  /** Running speed, px/s. Sand wears everyone down: long rallies slow both sides, so they end. */
-  pace(s: Side): number { return this.skill[s].speed * M * clamp(1 - 0.045 * (this.crossings - 4), 0.6, 1); }
-
-  /** Seconds to cover a distance from the speed he's at now. */
-  private runTime(p: Athlete, d: number, v: number): number {
-    const a = ACCEL * M, ramp = (v * v - p.v * p.v) / (2 * a);
-    return d < ramp ? (Math.sqrt(p.v * p.v + 2 * a * d) - p.v) / a : (v - p.v) / a + (d - ramp) / v;
-  }
-
-  /** The best place for this player to meet the ball, and how soon (s) it gets there. */
-  private playSpot(p: Athlete, used: number): P3 & { t: number } {
-    const end = this.timeTo(0) ?? 0, v = this.pace(p.side), wait = Math.max(0, p.reactAt - this.t, p.downUntil - this.t);
-    let best: (P3 & { t: number }) | null = null, bestSlack = -Infinity;
-    for (const z of used === 0 ? [0.95, 0.75, 0.5, 0.25, 0.1] : [SET_Z - 0.1, 1.9, 1.4, 0.9, 0.5, 0.15]) {
-      const t = this.timeTo(z);
-      if (t === null) continue;
-      const q = this.at(t), slack = t - wait - this.runTime(p, Math.max(0, dist(p, q) - 3), v);
-      if (slack > 0.04) return { ...q, t };
-      if (slack > bestSlack) { bestSlack = slack; best = { ...q, t }; }
+  private planFor(who: Player, used: number): Plan {
+    const side = who.side, dir = dirOf(side), mk = (kind: Kind, z: number): Plan | null => { const t = this.timeDown(z); return t === null ? null : { who, kind, t: this.t + t, x: this.at(t).x, z, used }; };
+    if (used === 2) {
+      const p = mk('spike', SPIKE_Z);
+      if (p && p.t - this.t > 0.4 && p.x * dir < -0.2 && p.x * dir > -4.2) return p;
+      return mk('free', CONTACT.free.z) ?? { who, kind: 'free', t: this.t, x: this.ball.x, z: this.ball.z, used };
     }
-    return best ?? { ...this.at(end), t: end };
+    const kind = used === 1 ? 'set' : 'pass', high = used === 1 ? mk(kind, CONTACT.set.z) : null;
+    if (high && high.t - this.t - Math.abs(high.x - who.x) / this.skill[side].speed > 0.05) return high;
+    return mk(kind, CONTACT.pass.z) ?? { who, kind, t: this.t, x: this.ball.x, z: this.ball.z, used };
   }
 
   // ---------- stepping ----------
 
-  update(dt: number): void {
-    const n = Math.max(1, Math.ceil(dt / (1 / 240)));
-    for (let i = 0; i < n; i++) this.step(dt / n);
-  }
-
-  private slide(dt: number): void { this.slid += clamp(this.shift - this.slid, -SLIDE * dt, SLIDE * dt); }
-  /** Moves only your blocker's shuffle, while the coach has everything else stopped. */
-  slideNow(dt: number): void {
-    this.slide(dt);
-    if (this.attack && this.blocker.jumpAt === null) this.blocker.x += clamp(this.attack.spot.x + this.slid - this.blocker.x, -60 * dt, 60 * dt);
-  }
+  update(dt: number): void { const n = Math.max(1, Math.ceil(dt / (1 / 240))); for (let i = 0; i < n; i++) this.step(dt / n); }
 
   private step(dt: number): void {
     this.t += dt;
-    this.slide(dt);
-    if (this.phase === 'rally') this.showAim(dt);
-    for (const p of this.players) this.movePlayer(p, dt);
-    if (this.phase === 'serve') {
-      this.holdBall();
-      if (this.t >= this.serveAt) this.serve(chooseServe(this));
-      return;
-    }
-    if (this.phase === 'dead') { this.bounce(dt); return; }
-
-    const b = this.ball, y0 = b.y, x0 = b.x;
-    b.x += b.vx * dt; b.y += b.vy * dt; b.z += b.vz * dt - 0.5 * G * dt * dt; b.vz -= G * dt;
-    const stuffed = this.checkBlock(y0); // (a stuffed ball is put back on the hitter's side: that's no net fault)
-    if (!stuffed && (y0 - NET) * (b.y - NET) <= 0 && y0 !== b.y) this.crossNet(x0, y0);
-    this.checkTouch();
-    if (this.phase === 'rally' && b.z <= 0) this.land();
+    for (const p of this.players) this.walk(p, dt);
+    if (this.phase === 'serve') { this.holdBall(); if (this.t >= this.startAt) this.serve(); return; }
+    const b = this.ball, x0 = b.x;
+    if (this.phase === 'dead') { this.roll(dt); return; }
+    b.x += b.vx * dt; b.z += b.vz * dt - 0.5 * b.g * dt * dt; b.vz -= b.g * dt;
+    if (!this.checkBlock(x0)) this.checkNet(x0);
+    this.play();
+    if (this.phase === 'rally' && b.z <= BALL_R) this.land();
   }
 
-  private crossNet(x0: number, y0: number): void {
-    const b = this.ball, from = sideOf(y0);
-    if (b.z < NET_TOP && x0 > COURT.l - 5 && x0 < COURT.r + 5) { // into the net: it drops, and can still be played
-      b.y = NET + back(from) * 2.5; b.vy *= -0.1; b.vx *= 0.3; b.vz = Math.min(b.vz, 0) * 0.3;
-      this.netted = true;
-      this.events.push({ type: 'net', x: b.x, y: b.y, z: b.z, side: from });
-      this.assign();
-      return;
+  private serve(): void {
+    const s = this.server, b = this.ball, dir = dirOf(s.side);
+    this.phase = 'rally';
+    this.last = s;
+    this.side = s.side;
+    if (this.practice) {
+      b.x = s.x + 0.15; b.z = 2.2;
+      Object.assign(b, this.arc(b, rand(-1.4, -0.9), SPIKE_Z, rand(5, 5.7)));
+      this.touches = 2;
+      this.lastKind = 'set';
+      this.pose(s, 'set', 0.35);
+      this.events.push({ type: 'set', x: b.x, z: b.z, side: 'you', grade: 'good' });
+    } else {
+      b.z = 2.4;
+      Object.assign(b, this.arc(b, dir * rand(3.2, 5.6), CONTACT.pass.z, rand(4.4, 5)));
+      this.touches = 3; // it has to go over
+      this.pose(s, 'swing', 0.4);
+      this.events.push({ type: 'serve', x: b.x, z: b.z, side: s.side });
     }
-    if (b.x < COURT.l - 2 || b.x > COURT.r + 2) this.wentWide = true;
-    this.crossings++;
+    this.assign();
   }
 
-  private checkBlock(y0: number): boolean {
+  /** Contacts, jumps and blocks that are due. */
+  private play(): void {
+    const p = this.plan;
+    if (!p) return;
+    const w = p.who, ai = this.brain[w.side], left = p.t - this.t, b = this.ball;
+    // too low to spike any more: he can still bump it over from the sand
+    if (p.kind === 'spike' && !w.air && (b.z < 2.2 && b.vz < 0)) { const t = this.timeDown(CONTACT.free.z); this.plan = { who: w, kind: 'free', t: this.t + (t ?? 0), x: this.at(t ?? 0).x, z: CONTACT.free.z, used: p.used }; return; }
+    if (ai) this.think(p, left);
+    else {
+      if (p.kind === 'spike' && this.jumpAt !== null && this.t >= this.jumpAt && !w.air) { this.jumpAt = null; this.leap(w, p.x - CONTACT.spike.dx * dirOf(w.side), Math.max(0.2, left)); }
+      const q = this.queued;
+      if (q && (p.kind !== 'spike' || w.air)) {
+        if (this.reaches(p) && (p.kind !== 'spike' || q.err !== 0.14 || left <= 0.02)) { this.swingNow(p, q.drag, q.err); return; }
+        if (this.t > q.until) { this.queued = null; if (w.air && !w.swung) { w.swung = true; this.pose(w, 'swing', 0.35); this.events.push({ type: 'whiff', x: w.x, z: w.z + 2, side: w.side }); } }
+      }
+      // still holding as it drops past: he takes a late poke at it
+      if (this.holding && this.reaches(p) && (p.kind === 'spike' ? b.z < w.z + CONTACT.spike.z - 0.6 : left < -0.085)) this.swingNow(p, this.drag, -0.15);
+    }
+    if (p.kind === 'spike' && this.brain[other(w.side)]) this.thinkBlock(p, w);
+  }
+
+  // ---------- the computer ----------
+
+  private think(p: Plan, left: number): void {
+    const w = p.who, sk = this.skill[w.side], foe = other(w.side);
+    if (p.kind === 'spike') {
+      if (!w.air) { if (left <= JUMP_UP + this.ai.jump) this.leap(w, p.x - CONTACT.spike.dx * dirOf(w.side), Math.max(0.2, left)); return; }
+      if (left > this.ai.err * 0.8 || w.swung || !this.reaches(p)) return;
+      const back = this.team(foe).find((q) => q.role === 'back')!, wall = this.team(foe).find((q) => q.role === 'net')!, from = this.ball, dir = dirOf(w.side);
+      const up = wall.air && wall.z > 0.45, min = this.steepest(from, dir, this.speedFrom(from.z, sk)) ?? 9, d = Math.abs(back.x);
+      let shot: Shot = { type: 'hit', depth: Math.random() < sk.smart ? (d - min > HALF - 0.4 - d ? rand(min, min + 0.6) : rand(HALF - 1.1, HALF - 0.3)) : rand(min, HALF - 0.3) };
+      if (min > HALF || (up && Math.random() < sk.sees) || Math.random() < 0.08) shot = { type: 'arc', x: dir * (d > 4 ? rand(1.8, 3) : rand(4.8, 6.2)), z: BALL_R, apex: Math.max(from.z + 0.4, 3.6), g: ROLL_G };
+      this.strike(p, shot, null, this.ai.err);
+      return;
+    }
+    if (left > this.ai.err || !this.reaches(p)) { if (left < -0.25) this.plan = null; return; }
+    this.strike(p, null, null, -this.ai.err);
+  }
+
+  /** The other side's blocker, watching the hitter leave the sand. */
+  private thinkBlock(p: Plan, w: Player): void {
+    const s = other(w.side), sk = this.skill[s], b = this.team(s).find((q) => q.role === 'net')!;
+    if (w.air && !this.ai.seen) { this.ai.seen = true; this.blockAt = Math.random() < sk.block ? this.t + Math.max(0, sk.blockLag + bell() * 0.19) : null; }
+    if (this.blockAt !== null && this.t >= this.blockAt) { this.blockAt = null; if (Math.abs(b.x) < 1.4) this.leap(b, -dirOf(s) * 0.5); }
+    void p;
+  }
+
+  // ---------- net and block ----------
+
+  private checkBlock(x0: number): boolean {
     const b = this.ball;
-    if (this.lastKind !== 'spike' || this.blocked) return false;
-    const p = this.team(other(this.side)).find((q) => q.role === 'block')!;
-    if (p.z < 0.25 || (y0 - p.y) * (b.y - p.y) > 0 || Math.abs(b.x - p.x) > BLOCK_WIDE + FINGERS || b.z > 2.42 + p.z || b.z < 2) return false;
-    const edge = Math.abs(b.x - p.x) > BLOCK_WIDE, high = clamp(p.z / JUMP_H, 0, 1); // best at the top of his jump
-    this.blocked = true;
-    this.events.push({ type: 'block', x: b.x, y: b.y, z: b.z, side: p.side });
-    if (Math.random() < lerp(0.08, 0.55, high) * (edge ? 0.4 : 1)) { // stuffed: straight back down on the hitter's side
-      b.vy *= -rand(0.35, 0.6); b.vx = b.vx * 0.4 + rand(-25, 25); b.vz = -rand(1, 4);
-      b.y = NET + back(this.side) * 3;
-      this.side = p.side; this.touches = 3; this.last = p;
-    } else { // a piece of it: up and slower, and that's their first touch
-      b.vx = b.vx * 0.5 + rand(-20, 20); b.vy *= rand(0.25, 0.5); b.vz = rand(4, 6);
-      this.side = p.side; this.touches = 1; this.last = null;
+    if (this.lastKind !== 'spike' || this.hitWall) return false;
+    const w = this.team(other(this.side)).find((q) => q.role === 'net')!, wall = dirOf(w.side) * 0.12; // hands over the net
+    if ((x0 - wall) * (b.x - wall) > 0 || !w.air || w.z < 0.12 || Math.abs(w.x) > 1.1) return false;
+    const over = w.z + BLOCK_HAND - b.z;
+    if (over < -0.02 || b.z < NET_TOP - 0.1) return false;
+    this.hitWall = true;
+    if (over > 0.1 && Math.random() < 0.9) { // stuffed
+      b.x = x0; b.vx *= -rand(0.25, 0.45); b.vz = -rand(5.5, 9); b.g = G;
+      this.side = w.side; this.touches = 3; this.lastKind = 'block'; this.last = w;
+      this.events.push({ type: 'stuff', x: b.x, z: b.z, side: w.side });
+    } else { // off the fingertips: up and slower, still in play
+      b.vx *= rand(0.25, 0.4); b.vz = rand(4, 6); b.g = G;
+      this.events.push({ type: 'touchblock', x: b.x, z: b.z, side: w.side });
     }
-    this.clearAim();
+    this.hard = false;
     this.assign();
     return true;
   }
 
-  private checkTouch(): void {
-    const p = this.chaser, b = this.ball, a = this.attack;
-    if (!p || this.t < p.downUntil) return;
-    if (a?.jumped) {
-      if (this.t >= a.tc) this.swing(a); // it goes at the top of the jump
-      return;
-    }
-    if (a && this.t < a.tc + 0.05) return; // he's still coming in to hit it
-    if (sideOf(b.y) !== p.side || this.t < p.reactAt) return;
-    const d = dist(p, b), high = this.used === 0 ? DIG_Z : SET_Z;
-    if (b.vz < 0 && b.z <= high && d <= REACH) this.playBall(p, false);
-    else if (b.z <= 0.4 && b.vz < 0 && d <= DIVE) { // full stretch
-      p.flip = b.x < p.x;
-      p.slide = { x: lerp(p.x, b.x, 0.7), y: lerp(p.y, b.y, 0.7) };
-      this.playBall(p, true);
-    }
+  private checkNet(x0: number): void {
+    const b = this.ball;
+    if (x0 * b.x > 0 || x0 === b.x) return;
+    if (b.z > NET_TOP + BALL_R * 0.4) { this.crossings++; return; }
+    b.x = Math.sign(x0) * 0.12; b.vx *= -0.12; b.vz = Math.min(0, b.vz) * 0.3; b.g = G;
+    this.hard = false;
+    this.netted = true;
+    this.events.push({ type: 'net', x: 0, z: b.z, side: x0 < 0 ? 'you' : 'cpu' });
+    this.assign();
   }
 
   private land(): void {
-    const b = this.ball, on = sideOf(b.y), ball = 2;
-    const inside = b.x > COURT.l - ball && b.x < COURT.r + ball && b.y > COURT.t - ball && b.y < COURT.b + ball;
-    const good = inside && !(this.wentWide && on !== this.side);
-    const winner = good ? other(on) : other(this.side), k = this.lastKind;
-    let title = 'POINT', detail = '';
-    if (good && on !== this.side) { // it hit their sand
-      if (this.lastKind === 'serve') { title = 'ACE!'; detail = 'NOBODY TOUCHED THE SERVE'; }
-      else if (this.blocked) { title = 'BLOCK!'; detail = 'RIGHT BACK DOWN'; }
-      else if (k === 'spike') { title = 'KILL!'; detail = this.lastLabel; }
-      else { title = 'DOWN!'; detail = 'IT DROPS IN'; }
-    } else if (this.netted) { title = 'NET!'; detail = k === 'serve' ? 'THE SERVE DIDN\'T CLEAR' : 'INTO THE TAPE'; }
-    else if (!good && this.blocked) { title = 'OFF THE BLOCK!'; detail = 'LAST TOUCHED BY THE BLOCKER'; }
-    else if (!good) { title = 'OUT!'; detail = k === 'serve' ? 'THE SERVE' : k === 'pass' ? 'THE PASS GOT AWAY' : k === 'set' ? 'THE SET GOT AWAY' : 'THE HIT'; }
-    else { title = 'DROPPED!'; detail = k === 'pass' ? 'NOBODY GOT TO THE PASS' : k === 'set' ? 'NOBODY GOT TO THE SET' : 'IT NEVER WENT OVER'; }
+    const b = this.ball, on: Side = b.x < 0 ? 'you' : 'cpu', good = Math.abs(b.x) <= HALF + BALL_R, k = this.lastKind;
+    let title = 'POINT', detail = '', winner = good ? other(on) : other(this.side);
+    if (!good && this.hitWall && k === 'spike') { winner = this.side; title = 'OFF THE BLOCK!'; detail = 'AND OUT'; } // they touched it last
+    else if (good && on !== this.side) {
+      if (k === 'block') { title = 'STUFFED!'; detail = 'RIGHT BACK DOWN'; }
+      else if (k === 'spike' && this.hard) { title = this.lastGrade === 'perfect' ? 'CRUSHED!' : 'KILL!'; detail = Math.abs(b.x) > 5.6 ? 'DEEP CORNER' : Math.abs(b.x) < 3.6 ? 'STRAIGHT DOWN' : ''; }
+      else if (k === 'spike') { title = this.hitWall ? 'OFF THE BLOCK!' : 'OVER THE TOP!'; }
+      else if (k === 'serve') { title = 'ACE!'; detail = 'NOBODY TOUCHED IT'; }
+      else { title = 'IT DROPS!'; }
+    } else if (this.netted) { title = 'NET!'; detail = this.side === 'you' ? 'HIT IT HIGHER' : ''; }
+    else if (!good) { title = 'OUT!'; }
+    else { title = 'DROPPED!'; }
+    b.z = BALL_R;
+    this.events.push({ type: 'land', x: b.x, z: 0, side: on, hard: this.hard });
+    b.vz = this.hard ? 3.6 : 2.2; b.vx *= 0.3; b.g = G;
+    this.finish(winner, title, detail);
+  }
+  private finish(winner: Side, title: string, detail: string): void {
     this.result = { winner, title, detail };
     this.phase = 'dead';
-    b.z = 0;
-    this.events.push({ type: 'land', x: b.x, y: b.y, z: 0, side: on, hard: this.lastHard });
-    b.vz = this.lastHard ? 2.4 : 1.8; b.vx *= 0.25; b.vy *= 0.25;
-    this.chaser = null;
-    this.attack = null;
-    this.clearAim();
-    for (const p of this.players) if (this.t >= p.downUntil) this.setPose(p, p.side === winner ? 'cheer' : 'ready', 9);
+    this.plan = this.queued = this.jumpAt = null;
+    this.holding = false;
+    for (const p of this.players) if (this.t >= p.downUntil) this.pose(p, p.side === winner ? 'cheer' : 'sad', 9);
   }
-
-  private bounce(dt: number): void {
+  private roll(dt: number): void {
     const b = this.ball;
-    b.x += b.vx * dt; b.y += b.vy * dt; b.z += b.vz * dt; b.vz -= G * dt;
-    if (b.z < 0) { b.z = 0; b.vz = Math.abs(b.vz) > 0.7 ? -b.vz * 0.4 : 0; b.vx *= 0.5; b.vy *= 0.5; }
+    b.x += b.vx * dt; b.z += b.vz * dt; b.vz -= G * dt;
+    if (b.z < BALL_R) { b.z = BALL_R; b.vz = Math.abs(b.vz) > 0.8 ? -b.vz * 0.4 : 0; b.vx *= 0.55; }
   }
 
   // ---------- players ----------
 
-  private setPose(p: Athlete, pose: string, secs: number): void { p.pose = pose; p.poseUntil = this.t + secs; }
+  private pose(p: Player, pose: Pose, secs: number): void { p.pose = pose; p.poseAt = this.t; p.poseUntil = this.t + secs; }
 
-  private movePlayer(p: Athlete, dt: number): void {
-    const x0 = p.x, y0 = p.y;
-    if (p.jumpAt !== null) { // in the air
-      const s = (this.t - p.jumpAt) / (JUMP_UP * 2);
-      p.z = s >= 1 ? 0 : 4 * JUMP_H * s * (1 - s);
-      if (s >= 1) p.jumpAt = null;
-      else {
-        const a = this.attack;
-        if (a && a.hitter === p) this.runTo(p, { x: a.spot.x, y: a.spot.y + back(p.side) * 4 }, 22, dt); // drifts into the ball
-        p.moving = false;
-        return;
-      }
-    }
-    if (this.t < p.downUntil) {
-      p.moving = false; p.v = 0;
-      if (p.slide) { p.x = lerp(p.x, p.slide.x, Math.min(1, dt * 14)); p.y = lerp(p.y, p.slide.y, Math.min(1, dt * 14)); }
+  /** Up he goes, drifting so he's under the ball when it gets there. */
+  private leap(p: Player, toX: number, secs = 0.4): void {
+    if (p.air || this.t < p.downUntil) return;
+    p.air = true;
+    p.swung = false;
+    p.vz = JUMP_V;
+    p.vx = clamp((toX - p.x) / secs, -4.5, 4.5);
+    this.pose(p, this.plan?.who === p ? 'cock' : 'block', 2);
+    this.events.push({ type: 'jump', x: p.x, z: 0, side: p.side });
+  }
+
+  private walk(p: Player, dt: number): void {
+    const dir = dirOf(p.side);
+    if (p.air) {
+      p.x += p.vx * dt; p.z += p.vz * dt; p.vz -= JUMP_G * dt;
+      if (p.x * dir > -0.3) { p.x = -dir * 0.3; p.vx = 0; }
+      if (p.z <= 0) { p.z = 0; p.air = false; p.vz = 0; p.vx *= 0.3; if (this.phase !== 'dead') this.pose(p, 'land', 0.18); }
       return;
     }
-    p.slide = null;
-    if (this.phase === 'serve') { p.moving = false; return; }
-    if (this.phase === 'dead') { p.moving = false; if (p.pose === 'cheer') p.z = Math.abs(Math.sin(this.t * 7 + p.x)) * 0.3; return; }
-    const v = this.pace(p.side);
-    if (this.t < p.reactAt && p === this.chaser) { p.moving = false; p.v = 0; return; }
-    const goal = this.goalFor(p, v);
-    p.v = goal && dist(p, goal) > 1 ? Math.min(goal.v ?? v, p.v + ACCEL * M * dt) : 0;
-    if (goal) this.runTo(p, goal, p.v, dt);
-    const d = Math.hypot(p.x - x0, p.y - y0);
-    p.run += d;
-    p.moving = d > v * dt * 0.25;
-  }
-
-  private runTo(p: Athlete, to: Vec, v: number, dt: number): void {
-    const d = dist(p, to), step = Math.min(d, v * dt);
-    if (d < 0.5) return;
-    p.x += ((to.x - p.x) / d) * step;
-    p.y += ((to.y - p.y) / d) * step;
-    const n = (p.y - NET) * back(p.side); // stay on your own side
-    if (n < 5) p.y = offNet(p.side, 5);
-  }
-
-  private jump(p: Athlete, pose: string): void { p.jumpAt = this.t; this.setPose(p, pose, JUMP_UP * 2); }
-
-  private goalFor(p: Athlete, v: number): (Vec & { v?: number }) | null {
-    const s = p.side, a = this.attack, ours = this.chaser?.side === s;
-    if (p === this.chaser) {
-      if (a && a.hitter === p && this.t < a.tc) return this.approach(p, a, v);
-      return this.playSpot(p, this.used);
+    if (this.t < p.downUntil) { p.x += p.vx * dt; p.vx *= Math.exp(-6 * dt); return; }
+    if (this.phase === 'dead') { p.vx = 0; if (p.pose === 'cheer') p.z = Math.abs(Math.sin(this.t * 7 + p.home)) * 0.25; return; }
+    const goal = this.phase === 'serve' ? p.x : this.goalFor(p), d = goal - p.x, top = this.legs(p.side) * (this.t < p.poseUntil && p.pose !== 'platform' && p.pose !== 'hands' ? 0.45 : 1);
+    const want = this.t < p.reactAt && this.plan?.who === p ? 0 : clamp(d * 9, -top, top);
+    p.vx += clamp(want - p.vx, -ACCEL * dt, ACCEL * dt);
+    p.x += p.vx * dt;
+    if (p.x * dir > -0.3) p.x = -dir * 0.3;
+    p.run += Math.abs(p.vx) * dt;
+    const soon = this.plan?.who === p ? this.plan.t - this.t : 9;
+    p.face = Math.abs(p.vx) > 2.4 && soon > 0.3 ? Math.sign(p.vx) : dir;
+    if (this.t >= p.poseUntil) { // getting ready for it
+      const near = this.plan?.who === p && soon < 0.55 && Math.abs(p.vx) < 3.2;
+      p.pose = this.phase === 'serve' && p === this.server ? 'serve' : near ? (this.plan!.kind === 'spike' ? 'load' : this.plan!.z > 1.8 ? 'hands' : 'platform') : 'ready';
     }
-    if (ours) {
-      if (this.used === 2) return { x: lerp(p.x, MID, 0.4), y: offNet(s, 52) }; // the setter covers behind the hitter
-      // the passer gets ready to hit from anywhere along the net; anyone else backs up the play
-      return this.used === 1 ? { x: lerp(p.x, MID, 0.6), y: offNet(s, 48) } : { x: p.x < MID ? 54 : 126, y: offNet(s, 60) };
+  }
+
+  /** Long rallies tire everyone, so they end. */
+  private legs(s: Side): number { return this.skill[s].speed * clamp(1 - (this.crossings - 3) * 0.08, 0.35, 1); }
+  private goalFor(p: Player): number {
+    const dir = dirOf(p.side), q = this.plan;
+    if (!q) return p.x;
+    if (q.who === p) {
+      if (q.kind !== 'spike') return q.x - dir * CONTACT[q.kind].dx;
+      const left = q.t - this.t; // wait back, then run in
+      return q.x - dir * (left > 0.8 ? 2.6 : 1.1);
     }
-    if (!this.chaser) return null;
-    return p.role === 'block' ? this.blockGoal(p) : this.digGoal(p);
+    if (q.who.side === p.side) return -dir * (q.used === 0 ? 1.95 : q.used === 1 ? 3.7 : 3.2);
+    if (p.role === 'net') return -dir * 0.55;
+    return -dir * p.home;
   }
 
-  /** The hitter waits back, then runs in and jumps so he meets the ball at the top. */
-  private approach(p: Athlete, a: Attack, v: number): Vec {
-    const off = { x: a.spot.x, y: a.spot.y + back(p.side) * 12 }, wait = { x: a.spot.x, y: a.spot.y + back(p.side) * 40 };
-    const left = a.tc - JUMP_UP - this.t;
-    if (left <= 0 && !a.jumped) {
-      if (dist(p, off) < 17) { a.jumped = true; this.jump(p, 'cock'); }
-      else this.attack = null; // too late to jump: he'll play it from the sand
-      return off;
-    }
-    return left > this.runTime(p, dist(p, off), v) + 0.12 ? wait : off;
+  /** Where the ball would go if you let go now, for the dotted line. */
+  preview(): { flight: Ball; secs: number; land: number; kind: Kind; ready: boolean } | null {
+    const p = this.plan, m = this.mode;
+    if (!p || (m !== 'hit' && m !== 'spike') || (m === 'spike' && (!p.who.air || p.who.swung))) return null;
+    const ready = this.reaches(p), b = this.ball, from = m === 'spike' ? (ready ? { x: b.x, z: b.z } : { x: p.x, z: p.z }) : this.t > p.t ? { x: b.x, z: b.z } : { x: p.x, z: p.z };
+    const shot = this.shotFor(p.kind, this.drag, from, 'you'), flight = this.flight(from, shot, 'you'), z = shot.type === 'arc' ? shot.z : BALL_R;
+    return { flight, secs: this.timeDown(z, flight) ?? 0, land: this.at(this.timeDown(BALL_R, flight) ?? 0, flight).x, kind: p.kind, ready };
   }
-
-  private blockGoal(p: Athlete): Vec & { v?: number } {
-    const s = p.side, a = this.attack, late = this.skill[s].block + lerp(-0.2, 0.2, this.flow); // a good pass holds the blocker a moment longer
-    if (s === 'you' && !this.brain.you && a) return { x: clamp(a.spot.x + this.slid, COURT.l, COURT.r), y: offNet(s, 6) }; // he finds the hitter; you pick the side
-    if (a && this.used === 2 && a.blocked) {
-      if (a.jumped && p.jumpAt === null && this.t >= a.tc - JUMP_UP + 0.04 && this.t < a.tc && Math.abs(p.x - a.spot.x) < 24) this.jump(p, 'block');
-      const seen = this.t > a.setAt + this.skill[s].react + late;
-      return { x: seen ? a.spot.x : p.x, y: offNet(s, 6), v: this.pace(s) * 0.42 }; // shuffling along the net: two lanes is too far, one is a race
-    }
-    if (this.used === 2) return { x: p.x, y: offNet(s, 34) }; // not going up: drop off the net
-    return { x: this.used === 1 ? this.lean : MID, y: offNet(s, 9) };
-  }
-
-  private digGoal(p: Athlete): (Vec & { v?: number }) | null {
-    const s = p.side, a = this.attack, you = s === 'you' && !this.brain.you;
-    let { x, y } = a ? this.cover(a) : { x: MID + (MID - (this.used ? this.mate(this.chaser!).x : MID)) * 0.38, y: offNet(s, 68) };
-    if (s === 'cpu' && this.habits.length >= 3) { // leaning toward your favourite spots
-      x = lerp(x, this.habits.reduce((n, h) => n + h.x, 0) / this.habits.length, 0.25);
-      y = lerp(y, this.habits.reduce((n, h) => n + h.y, 0) / this.habits.length, 0.25);
-    }
-    const shown = a?.aim, read = this.readOn * (you ? 0.3 : this.skill[s].reads); // he's seen where it's going
-    return shown ? { x: lerp(x, shown.x, read), y: lerp(y, shown.y, read) } : { x, y };
-  }
-
-  /** The defender takes the sand his blocker leaves open, or the middle if nobody's up. */
-  cover(a: Attack): Vec {
-    const s = other(a.hitter.side), y = offNet(s, 68), b = this.team(s).find((q) => q.role === 'block')!;
-    if (!this.facing(a.hitter.side)) return { x: MID + (MID - a.spot.x) * 0.2, y };
-    const k = (y - a.spot.y) / (b.y - a.spot.y || 1), l = a.spot.x + (b.x - BLOCK_WIDE - a.spot.x) * k, r = a.spot.x + (b.x + BLOCK_WIDE - a.spot.x) * k;
-    const left = clamp(l - COURT.l, 0, 108), right = clamp(COURT.r - r, 0, 108), n = left + right || 1;
-    // toward the bigger gap; with a gap each side he has to stay home
-    return { x: MID + ((left > right ? COURT.l + left / 2 : COURT.r - right / 2) - MID) * (Math.abs(left - right) / n) * 0.75, y };
-  }
-}
-
-/** What a hard hit is called, from where it was hit and where it's going. */
-export function shotName(from: P3, to: Vec, side: Side): string {
-  const across = Math.abs(to.x - from.x), deep = Math.abs(to.y - NET);
-  if (across > 45 && deep < 62) return 'CUT SHOT';
-  if (across > 26) return 'CROSS COURT';
-  return Math.min(from.x - COURT.l, COURT.r - from.x) < 40 ? 'DOWN THE LINE' : side === 'you' || deep > 70 ? 'DEEP' : 'STRAIGHT DOWN';
 }

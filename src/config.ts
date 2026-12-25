@@ -1,20 +1,14 @@
-// The world is 180 x 320 pixels (portrait), like the football game. x runs across the
-// court, y down the screen, and height (z) is in metres, drawn as "up the screen".
-export const W = 180;
-export const H = 320;
-/** Canvas pixels per world pixel. */
-export const HD = 3;
+// Seen from the side. x runs along the court in metres with the net at 0 (you're on the
+// left, x < 0), z is height in metres. The canvas is W art pixels wide; its height follows
+// the phone (see Game.resize).
+export const W = 432;
+export const PX = 40; // art pixels per metre
 
-export const M = 13.5; // world px per metre along the sand: the 8 x 16 m court is 108 x 216 px
-export const ZM = 7.6; // world px per metre of height
 export const G = 9.8; // gravity, m/s²
-
-export const COURT = { l: 36, r: 144, t: 78, b: 294 };
-export const NET = 186; // the net's y
-export const MID = 90; // the middle of the court
-export const NET_TOP = 2.43; // metres
-export const NET_BOTTOM = 1.4;
+export const HALF = 7; // each side of the court, m (a little short of the real 8)
+export const NET_TOP = 2.3;
+export const BALL_R = 0.2;
 
 export const C = {
-  white: '#fff1e8', yellow: '#ffec27', red: '#e8265e', blue: '#1b62d6', ink: '#2a1530', dim: '#c9b6cf', plum: '#5d4364', orange: '#ff8a3c',
+  white: '#fff6e9', yellow: '#ffe14a', red: '#e8365e', ink: '#241432', plum: '#4a3560', dim: '#cbbfe0', orange: '#ff8a3c', green: '#7dffa0', hot: '#ff6b6b', sky: '#7fd4ff',
 };

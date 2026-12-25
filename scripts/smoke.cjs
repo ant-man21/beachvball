@@ -16,95 +16,81 @@ const check = (ok, what, extra = '') => { console.log(`${ok ? 'ok  ' : 'FAIL'} $
     return { ctx, page };
   };
   const { ctx, page } = await open();
-  const cdp = await ctx.newCDPSession(page), box = await page.locator('#game').boundingBox();
-  const at = (x, y) => ({ x: box.x + (x / 180) * box.width, y: box.y + (y / 320) * box.height });
-  const touch = (type, x, y) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [at(x, y)] });
-  const tap = async (x, y) => { await touch('touchStart', x, y); await touch('touchEnd'); };
-  const slide = async (x, y, dx, dy, lift = true) => { await touch('touchStart', x, y); for (let i = 1; i <= 6; i++) { await touch('touchMove', x + (dx * i) / 6, y + (dy * i) / 6); await page.waitForTimeout(16); } if (lift) await touch('touchEnd'); };
-  const state = () => page.evaluate(() => { const g = window.__game, s = g.sim; return { screen: g.screen, control: s.control, phase: s.phase, t: s.t, aim: s.aim, released: s.released, grade: s.grade, shift: s.shift, lesson: g.lesson, paused: g.paused, jump: s.blocker.jumpAt !== null, coach: g.settings.coach, level: g.settings.level }; });
-  const lesson = (k) => page.waitForFunction((q) => window.__game.lesson === q, k, { timeout: 30000, polling: 'raf' });
+  const cdp = await ctx.newCDPSession(page), box = await page.locator('#game').boundingBox(), k = box.width / 432;
+  const touch = (type, x, y) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [{ x: box.x + x * k, y: box.y + y * k }] });
+  const tap = async (id) => { const b = await page.evaluate((q) => { const r = window.__game.buttons().find((n) => n.id === q); return [r.x + r.w / 2, r.y + r.h / 2]; }, id); await touch('touchStart', ...b); await touch('touchEnd'); };
+  const state = () => page.evaluate(() => { const g = window.__game, s = g.sim; return { screen: g.screen, mode: s.mode, air: !!s.plan?.who.air, drag: s.drag, touches: s.touches, last: s.last?.id, home: s.digger.home, up: s.blocker.air, paused: g.paused, t: s.t, level: g.settings.level, hits: g.tally.hits }; });
+  // waits for a moment in the rally, to the frame
+  const when = (f, arg) => page.waitForFunction(f, arg, { timeout: 15000, polling: 'raf' });
   const shot = async (n) => { if (shots) await page.screenshot({ path: `${shots}/${n}.png` }); };
 
-  await page.waitForTimeout(700);
+  await page.waitForTimeout(500);
   check((await state()).screen === 'title', 'title screen');
   await shot('1-title');
-  const l0 = (await state()).level; await tap(90, 144); check((await state()).level !== l0, 'tapping OPPONENT changes it'); await tap(90, 144); await tap(90, 144);
-  await tap(90, 117);
+  const l0 = (await state()).level; await tap('level'); check((await state()).level !== l0, 'tapping OPPONENT changes it'); await tap('level'); await tap('level');
+
+  // one rally with a real finger: hold and let go, drag the set, jump, aim, swing. A lost ball just means another go
+  let s;
+  await tap('play');
   check((await state()).screen === 'play', 'PLAY starts a match, with the serve on its own');
+  const ready = (kind) => when((q) => { const s = window.__game.sim, p = s.plan; return s.mode === (q === 'spike' ? 'spike' : 'hit') && p.kind === q && p.t - s.t < (q === 'spike' ? 0.42 : 0.4); }, kind).then(() => true, () => false);
+  const now = (n) => when((q) => { const s = window.__game.sim, p = s.plan; return !p || p.t - s.t <= q; }, n);
+  await ready('pass'); await touch('touchStart', 200, 640); await now(0.05); await touch('touchEnd'); await page.waitForTimeout(60);
+  s = await state(); check(s.touches === 1 && s.last === 'a1', 'letting go in the ring passes it', `touches ${s.touches}`);
+  await ready('set'); await touch('touchStart', 200, 640); await touch('touchMove', 206, 620); await now(0.05); await shot('2-set'); await touch('touchEnd'); await page.waitForTimeout(60);
+  s = await state(); check(s.touches === 2 && s.last === 'a2', 'letting go in the ring sets it', `touches ${s.touches}`);
+  await ready('spike'); await touch('touchStart', 200, 640); await page.waitForTimeout(90);
+  check((await state()).air, 'pressing makes the hitter jump');
+  await touch('touchMove', 250, 670); s = await state(); check(s.drag.dx > 45 && s.drag.dy < -25, 'dragging aims the spike', JSON.stringify(s.drag));
+  await now(0.03); await shot('3-spike'); await touch('touchEnd');
+  check(await when(() => window.__game.sim.last?.id === 'a1' && window.__game.sim.hard || window.__game.sim.phase === 'dead').then(() => true, () => false), 'letting go swings');
+  // their ball: slide the digger, tap to block
+  await page.evaluate(() => { const g = window.__game; g.play(); g.match.serving = 'you'; g.rally(); g.sim.brain.you = false; });
+  await when(() => window.__game.sim.mode === 'wait' && window.__game.sim.phase === 'rally');
+  const h0 = (await state()).home; await touch('touchStart', 200, 640); await touch('touchMove', 240, 640); s = await state(); check(s.home < h0 - 0.8, 'sliding moves your digger', `${h0.toFixed(1)} -> ${s.home.toFixed(1)}`); await touch('touchEnd');
+  await when(() => { const s = window.__game.sim; return s.mode === 'block' && s.plan.t - s.t < 0.3; }); await touch('touchStart', 200, 640); await page.waitForTimeout(50); check((await state()).up, 'tapping makes your blocker jump'); await shot('4-block'); await touch('touchEnd');
+  await tap('pause'); s = await state(); await page.waitForTimeout(200); check(s.paused && (await state()).t === s.t, 'pause stops the game');
+  await tap('menu'); check((await state()).screen === 'title', 'QUIT goes back to the menu');
+  await tap('practice'); await ready('spike'); check((await state()).mode === 'spike', 'practice tosses you a set'); await touch('touchStart', 200, 640); await now(0.03); await touch('touchEnd');
+  await when(() => window.__game.tally.hits > 0); check(true, 'practice counts your hits');
+  await ctx.close();
 
-  // the coach walks through one rally, with a real finger
-  await lesson('pass');
-  await page.waitForTimeout(250); await shot('2-pass');
-  const t0 = (await state()).t; await page.waitForTimeout(200); check((await state()).t === t0, 'the coach stops the game at the moment to tap');
-  await tap(90, 250);
-  check((await state()).grade === 'perfect', 'a tap there is a perfect pass');
-  await lesson('set'); await page.waitForTimeout(700); await shot('3-set');
-  await slide(90, 260, -26, -2, false);
-  let s = await state(); check(s.aim?.lane === 0, 'dragging left sets to the left', JSON.stringify(s.aim));
-  await shot('4-setting'); await touch('touchEnd');
-  await lesson('spike'); await page.waitForTimeout(300); await shot('5-spike');
-  await slide(90, 250, 14, -26, false);
-  s = await state(); check(s.aim && s.aim.y < 150, 'dragging up aims the spike into their court', JSON.stringify(s.aim));
-  await page.waitForTimeout(500); await shot('6-aiming'); await touch('touchEnd');
-  check((await state()).released, 'letting go locks it in');
-
-  // blocking: put a fresh rally on their side
-  for (let n = 0; n < 8; n++) {
-    await page.evaluate(() => { const g = window.__game; g.lessons = { pass: 2, set: 2, spike: 2 }; g.play(); g.sim.start('you', 0); });
-    if (await lesson('block').then(() => true, () => false)) break;
-  }
-  await page.waitForTimeout(400); await shot('7-block');
-  await slide(90, 250, 24, 0, false);
-  s = await state(); check(s.shift > 4, 'dragging slides your block', s.shift.toFixed(1));
-  await page.waitForFunction(() => { const q = window.__game; return q.lesson === 'block' && q.sim.jumpIn < 0.03; }, null, { timeout: 8000, polling: 'raf' });
-  await shot('8-jump'); await touch('touchEnd'); check((await state()).jump, 'letting go makes him jump');
-  check(await page.evaluate(() => { const g = window.__game; g.settings.coach = 'off'; for (let i = 0; i < 60 * 240 && g.sim.phase !== 'dead'; i++) g.update(1 / 60); return g.sim.phase === 'dead'; }), 'the rally ends even if you stop playing');
-  await page.waitForTimeout(600); await shot('9-banner');
-  await page.evaluate(() => window.__game.play());
-  await tap(166, 33); check((await state()).paused, 'pause'); await shot('10-pause');
-  await tap(90, 122); check(!(await state()).paused, 'resume');
-
-  // whole matches, fast: a finger that taps and drags like a person, at each level
-  const play = async (level, drag, n) => {
-    const { ctx: c, page: p } = await open();
-    const o = await p.evaluate(({ level, drag, n }) => {
-      const g = window.__game, out = { won: 0, you: 0, cpu: 0, rallies: 0, secs: 0, ends: {}, stuck: 0, perfect: 0, kills: [0, 0] };
-      Object.assign(g.settings, { level, drag, coach: 'off', target: '7' });
-      const r = (a) => (Math.random() * 2 - 1) * a, sign = drag === 'pull' ? -1 : 1, X = 90, Y = 250;
-      const down = () => g.pointerDown({ x: X, y: Y }), to = (dx, dy) => g.pointerMove({ x: X + dx, y: Y + dy }), up = () => { if (g.drag) g.pointerUp(g.drag.cur); };
-      for (let i = 0; i < n; i++) {
-        g.play();
-        let key = '', wait = 0, did = false, off = 0, dead = false, guard = 0;
-        while (g.screen === 'play' && guard++ < 60 * 1500) {
-          const s = g.sim, k = s.control, a = s.attack, now = k + s.active?.id + s.crossings;
-          if (s.phase === 'dead') { if (!dead) { dead = true; out.rallies++; out.secs += s.t; out.ends[s.result.title] = (out.ends[s.result.title] ?? 0) + 1; } } else dead = false;
-          if (now !== key) { if (k !== 'set' || did) { up(); } key = now; wait = s.t + 0.25 + Math.random() * 0.25; did = false; off = r(1); }
-          if (k === 'pass' && !did && s.due < 0.09 + off * 0.12) { did = true; down(); up(); }
-          if (k === 'set' && !did && s.t > wait && s.due < 0.7) { did = true; const b = s.players[2].x, lane = Math.random() < 0.7 ? (b > 90 ? 0 : 2) : 1; down(); to(sign * [-24, 0, 24][lane], sign * [-3, -22, -3][lane]); up(); }
-          if (k === 'spike' && a && !did && s.t > wait && a.tc - s.t < 0.7) {
-            did = true;
-            const d = s.players[3], b = s.blockerOn('you'), far = (q) => Math.hypot(q.x - d.x, q.y - d.y) - (s.intoBlock(a.spot, q, b, 2) ? 60 : 0) + r(12);
-            const q = Array.from({ length: 5 }, () => ({ x: 90 + r(44), y: 126 + r(38) })).sort((m, n) => far(n) - far(m))[0];
-            down(); to((sign * (q.x - a.spot.x)) / 3.2, (sign * (q.y - a.spot.y)) / 3.2); if (Math.random() < 0.5) up();
+  // whole matches through the real screens, stepped fast, with an average thumb on it
+  const res = await Promise.all(['rookie', 'pro', 'allpro'].map(async (level) => {
+    const { ctx, page } = await open();
+    const r = await page.evaluate((lv) => {
+      const g = window.__game, step = g.update.bind(g), draw = document.createElement('canvas').getContext('2d'), bell = () => (Math.random() + Math.random() + Math.random() - 1.5) * 1.15;
+      g.update = () => {}; g.render = () => {};
+      g.settings.level = lv; g.settings.sound = 'off'; draw.canvas.width = 432; draw.canvas.height = g.view.h;
+      const out = { won: 0, of: 12, points: 0, yours: 0, secs: 0, stuck: 0 };
+      for (let m = 0; m < 12; m++) {
+        g.play(); let key = '', rel = 0, jump = 0, f = 0;
+        const at = { x: 200, y: 640 };
+        for (; f < 60 * 60 * 12 && g.screen === 'play'; f++) {
+          const s = g.sim, p = s.plan, id = p && `${p.who.id}${p.used}${s.crossings}${p.kind}${g.match.score.you + g.match.score.cpu}`;
+          if (id !== key) { key = id; rel = bell() * 0.085; jump = bell() * 0.085; }
+          if (p && s.phase === 'rally') {
+            const left = p.t - s.t, deep = Math.random() < 0.02 ? !g.deep : g.deep;
+            g.deep = deep;
+            if (s.mode === 'hit') { if (!s.holding && left < 0.4 && left > rel) g.pointerDown(at); else if (s.holding && left <= rel) g.pointerUp(at); }
+            else if (s.mode === 'spike') { if (!p.who.air && !s.holding && left < 0.42 + jump) g.pointerDown(at); else if (s.holding && p.who.air) { const to = deep ? { x: 260, y: 646 } : { x: 212, y: 700 }; g.pointerMove(to); if (left <= rel * 0.7) g.pointerUp(to); } }
+            else if (s.mode === 'block' && p.who.air && !s.blocker.air && left < 0.22 + jump) { g.pointerDown(at); g.pointerUp(at); }
           }
-          if (k === 'block' && a?.aim && a.held > 0.3 && !did) { did = true; down(); to(((a.aim.x - a.spot.x) * ((s.blocker.y - a.spot.y) / (a.aim.y - a.spot.y)) + off * 3) / 0.3, 0); }
-          if (k === 'block' && did && g.drag && s.jumpIn !== null && s.jumpIn < off * 0.12) up();
-          g.update(1 / 60);
+          step(1 / 60);
+          if (f % 97 === 0) Object.getPrototypeOf(g).render.call(g, draw); // and draw some of it
         }
-        if (g.screen !== 'over') { out.stuck++; continue; }
+        if (g.screen !== 'over') out.stuck++;
+        out.secs += f / 60; out.points += g.match.score.you + g.match.score.cpu; out.yours += g.match.score.you;
         if (g.match.winner === 'you') out.won++;
-        out.you += g.match.score.you; out.cpu += g.match.score.cpu; out.perfect += g.stats.you.perfect; out.kills[0] += g.stats.you.kills; out.kills[1] += g.stats.cpu.kills;
       }
       return out;
-    }, { level, drag, n });
-    await p.waitForTimeout(200);
-    if (shots) await p.screenshot({ path: `${shots}/over-${level}-${drag}.png` });
-    await c.close();
-    check(o.stuck === 0, `${n} matches on ${level}, drag ${drag}`, `won ${o.won}, points ${o.you}-${o.cpu}, ${(o.secs / o.rallies).toFixed(1)} s a rally, kills ${o.kills.join('-')}, ${JSON.stringify(o.ends)}`);
-  };
-  await Promise.all([play('rookie', 'swipe', 12), play('pro', 'swipe', 12), play('allpro', 'swipe', 12), play('pro', 'pull', 12)]);
-  check(errors.length === 0, 'no errors', errors.slice(0, 3).join(' | '));
+    }, level);
+    await ctx.close();
+    return [level, r];
+  }));
+  for (const [level, r] of res) check(!r.stuck, `12 ${level} matches finish`, `won ${r.won}/${r.of}, ${Math.round((100 * r.yours) / r.points)}% of points, ${(r.secs / r.points).toFixed(1)} s a point`);
+  check(!errors.length, 'no errors on the page', errors.slice(0, 3).join(' | '));
   await browser.close();
   console.log(fails.length ? `SMOKE FAILED: ${fails.join('; ')}` : 'SMOKE OK');
   process.exit(fails.length ? 1 : 0);
-})().catch((e) => { console.error(e); console.log('SMOKE FAILED'); process.exit(1); });
+})();

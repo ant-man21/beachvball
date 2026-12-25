@@ -1,20 +1,19 @@
 // Player settings, remembered on this device.
-import type { Beach } from './art.ts';
-import type { Level } from './skill.ts';
+import type { Beach } from './scene.ts';
+import type { Level } from './sim.ts';
 
-export interface Settings { level: Level; drag: 'swipe' | 'pull'; coach: 'on' | 'off'; speed: 'slow' | 'normal' | 'fast'; target: '7' | '11' | '21'; beach: Beach }
+export interface Settings { level: Level; target: '7' | '11' | '15'; speed: 'slow' | 'normal' | 'fast'; beach: Beach; sound: 'on' | 'off' }
 type Options = { [K in keyof Settings]: { label: string; values: [Settings[K], string][] } };
 export const OPTIONS: Options = {
   level: { label: 'OPPONENT', values: [['rookie', 'ROOKIE'], ['pro', 'PRO'], ['allpro', 'ALL-PRO']] },
-  drag: { label: 'DRAG', values: [['swipe', 'TOWARD IT'], ['pull', 'PULL BACK']] },
-  coach: { label: 'COACH', values: [['on', 'ON'], ['off', 'OFF']] },
+  target: { label: 'PLAY TO', values: [['7', '7'], ['11', '11'], ['15', '15']] },
   speed: { label: 'SPEED', values: [['slow', 'SLOW'], ['normal', 'NORMAL'], ['fast', 'FAST']] },
-  target: { label: 'PLAY TO', values: [['7', '7'], ['11', '11'], ['21', '21']] },
   beach: { label: 'BEACH', values: [['noon', 'NOON'], ['sunset', 'SUNSET'], ['night', 'NIGHT']] },
+  sound: { label: 'SOUND', values: [['on', 'ON'], ['off', 'OFF']] },
 };
-export const SPEED: Record<Settings['speed'], number> = { slow: 0.75, normal: 0.92, fast: 1.12 };
-const KEY = 'beachvball.settings.2';
-const DEFAULTS: Settings = { level: 'rookie', drag: 'swipe', coach: 'on', speed: 'normal', target: '7', beach: 'noon' };
+export const SPEED: Record<Settings['speed'], number> = { slow: 0.78, normal: 0.95, fast: 1.12 };
+const KEY = 'beachvball.settings.3', SEEN = 'beachvball.seen.3';
+const DEFAULTS: Settings = { level: 'rookie', target: '7', speed: 'normal', beach: 'noon', sound: 'on' };
 
 export function loadSettings(): Settings {
   const s = { ...DEFAULTS };
@@ -36,12 +35,8 @@ export function cycle(s: Settings, k: keyof Settings): void {
 }
 export const valueName = (s: Settings, k: keyof Settings): string => (OPTIONS[k].values as [string, string][]).find(([id]) => id === s[k])![1];
 
-/** How many times the coach has walked you through each job (he stops after two). */
-export type Lesson = 'pass' | 'set' | 'spike' | 'block';
-const LESSONS = 'beachvball.lessons.2';
-export function loadLessons(): Partial<Record<Lesson, number>> {
-  try { return JSON.parse(localStorage.getItem(LESSONS) ?? '{}') as Partial<Record<Lesson, number>>; } catch { return {}; }
-}
-export function saveLessons(l: Partial<Record<Lesson, number>>): void {
-  try { localStorage.setItem(LESSONS, JSON.stringify(l)); } catch { /* ignore */ }
-}
+/** How often you've done each thing: its hint goes away once you've got it. */
+export type Move = 'pass' | 'set' | 'jump' | 'spike' | 'slide' | 'block';
+export type Seen = Partial<Record<Move, number>>;
+export function loadSeen(): Seen { try { return JSON.parse(localStorage.getItem(SEEN) ?? '{}') as Seen; } catch { return {}; } }
+export function saveSeen(s: Seen): void { try { localStorage.setItem(SEEN, JSON.stringify(s)); } catch { /* ignore */ } }
