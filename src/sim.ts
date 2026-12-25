@@ -18,6 +18,9 @@ export type Grade = 'perfect' | 'good' | 'early' | 'late';
 export type Drag = { dx: number; dy: number };
 export type P3 = { x: number; y: number; z: number };
 
+/** What a blocker takes away: 1 the line (straight ahead, by the near sideline), 2 the angle across court. The digger has the rest. */
+export type Call = 'line' | 'cross';
+
 export const other = (s: Side): Side => (s === 'you' ? 'cpu' : 'you');
 /** The way this side attacks: you hit to the right. */
 export const dirOf = (s: Side) => (s === 'you' ? 1 : -1);
@@ -34,7 +37,8 @@ export const SPIKE_Z = 3.25; // the best height to hit it
 const JUMP_V = 5, JUMP_G = 13;
 export const JUMP_UP = JUMP_V / JUMP_G; // seconds from take-off to the top
 const JUMP_EARLY = 0.24; // press sooner than this before the right moment and the jump still waits this long
-const BLOCK_HAND = 2.15, BLOCK_WIDE = 0.52; // a blocker's hands: height above the feet, and reach either side
+export const BLOCK_WIDE: Record<Call, number> = { line: 0.42, cross: 0.66 }; // reach either side of the hands: line shots all come through one gap, cross-court ones fan out
+const BLOCK_HAND = 2.15; // a blocker's hands: height above the feet, and reach either side
 export const PERFECT = 0.055, GOOD = 0.12; // how far off (s) the contact can be
 export const BUFFER = 0.2; // let go this much too soon and you still get a hand to it
 const TOPSPIN = 17, ROLL_G = 19; // spikes dip, and so do soft shots
@@ -50,10 +54,11 @@ export type Level = 'rookie' | 'pro' | 'allpro';
 // block: how often they go up; sees: how often they hit round your block; reads: how fast (m/s) their digger drifts to where you're aiming
 export const LEVELS: Record<Level, Skill> = {
   rookie: { speed: 3.9, react: 0.22, fooled: 0.42, dig: 0.65, err: 0.15, block: 0.22, blockLag: 0.14, sees: 0.1, power: 0.88, smart: 0.2, reads: 0, jumpServe: 0.15 },
-  pro: { speed: 4.4, react: 0.18, fooled: 0.38, dig: 0.65, err: 0.115, block: 0.36, blockLag: 0.1, sees: 0.3, power: 0.97, smart: 0.45, reads: 0.8, jumpServe: 0.4 },
-  allpro: { speed: 4.9, react: 0.15, fooled: 0.33, dig: 0.72, err: 0.085, block: 0.5, blockLag: 0.08, sees: 0.45, power: 1.05, smart: 0.65, reads: 1.6, jumpServe: 0.65 },
+  pro: { speed: 4.5, react: 0.17, fooled: 0.38, dig: 0.7, err: 0.1, block: 0.45, blockLag: 0.1, sees: 0.4, power: 1, smart: 0.5, reads: 1.2, jumpServe: 0.4 },
+  allpro: { speed: 5, react: 0.14, fooled: 0.32, dig: 0.8, err: 0.07, block: 0.62, blockLag: 0.07, sees: 0.6, power: 1.1, smart: 0.8, reads: 2.2, jumpServe: 0.65 },
 };
-const YOU: Skill = { speed: 5, react: 0.12, fooled: 0.28, dig: 0.95, err: 0.05, block: 0.6, blockLag: 0.1, sees: 0.4, power: 1, smart: 0.6, reads: 0, jumpServe: 0.5 };
+const YOU: Skill = { speed: 5, react: 0.12, fooled: 0.28, dig: 1.13, err: 0.05, block: 0.6, blockLag: 0.1, sees: 0.4, power: 1, smart: 0.6, reads: 0, jumpServe: 0.5 };
+const QUICK = 3.95, HIGH = 6.4; // how high a set can go (m)
 
 export interface Player {
   id: string; side: Side; role: 'back' | 'net';
@@ -61,6 +66,7 @@ export interface Player {
   home: { x: number; y: number }; // where they defend: how far from the net, and across
   reactAt: number; downUntil: number;
   swung: boolean; // one swing a jump
+  dive: number; // at full stretch: when they meet the ball, or did (0: not diving)
   pose: Pose; poseAt: number; poseUntil: number;
   face: number; run: number;
 }
@@ -104,6 +110,10 @@ export class Sim {
   /** Your finger is down (and where it's dragged to). */
   holding = false;
   drag: Drag = { dx: 0, dy: 0 };
+  /** Which way each side is blocking. Yours is your pick, any time before their hitter goes up. */
+  call: Record<Side, Call> = { you: 'line', cpu: 'cross' };
+  placed = false; // you've put your digger somewhere yourself
+  private tells = { line: 0.5, cross: 0.5 }; // how often you've blocked line, and hit cross: they learn
   hard = false; // the ball in the air was spiked or jump served
   private raw: Drag = { dx: 0, dy: 0 };
   private base: Drag = { dx: 0, dy: 0 }; // where the finger was when this touch began
@@ -117,14 +127,14 @@ export class Sim {
   private startAt = 0;
   private wobbles: number[] = []; // when a float serve is going to dart
   private wobble = 0; // and how much
-  private ai = { err: 0, jump: 0, seen: false, shade: 0 }; // the CPU's timing for the touch it's about to make
+  private ai = { err: 0, jump: 0, seen: false, fake: false, hang: 1 }; // the CPU's timing for the touch it's about to make
   private blockAt: number | null = null; // when the CPU's blocker goes up
 
   // ---------- setup ----------
 
   start(serving: Side, serverIdx: number): void {
     const mk = (id: string, side: Side, role: 'back' | 'net', y: number): Player => ({
-      id, side, role, x: -dirOf(side) * 4.6, y, z: 0, vx: 0, vy: 0, vz: 0, air: false, home: { x: 4.7, y: 0 }, reactAt: 0, downUntil: 0, swung: false, pose: 'ready', poseAt: 0, poseUntil: 0, face: dirOf(side), run: 0,
+      id, side, role, x: -dirOf(side) * 4.6, y, z: 0, vx: 0, vy: 0, vz: 0, air: false, home: { x: 4.7, y: 0 }, reactAt: 0, downUntil: 0, swung: false, dive: 0, pose: 'ready', poseAt: 0, poseUntil: 0, face: dirOf(side), run: 0,
     });
     this.t = 0;
     this.phase = 'serve';
@@ -133,7 +143,7 @@ export class Sim {
     this.touches = 0;
     this.last = this.plan = this.result = null;
     this.queued = this.jumpAt = this.blockAt = this.slideFrom = null;
-    this.hard = this.hitWall = this.netted = false;
+    this.hard = this.hitWall = this.netted = this.placed = false;
     this.lastKind = 'serve';
     this.wobbles = [];
     this.crossings = 0;
@@ -220,10 +230,10 @@ export class Sim {
     }
     if (kind === 'serve') return { type: 'hit', x: dir * clamp(5.2 + dx * 0.035, 2.8, HALF - 0.15), y: y(0) };
     if (kind === 'free') return { type: 'arc', x: dir * clamp(4.8 + dx * 0.035, 1.6, HALF - 0.4), y: y(0), z: BALL_R, apex: 4.4 };
-    // pass: to your partner by the net; set: up for the hit, and up or down the screen slides it along the net
-    const x = (kind === 'pass' ? -2 : -1.1) + dx * 0.045;
-    if (x > 0.7) return { type: 'arc', x: dir * clamp(x, 1.6, HALF - 0.5), y: y(from.y * 0.5), z: BALL_R, apex: 4.2 }; // over on two!
-    return { type: 'arc', x: dir * clamp(x, -5.5, -0.8), y: y(kind === 'pass' ? 0 : from.y * 0.5, WIDE - 0.7), z: kind === 'pass' ? CONTACT.set.z : SPIKE_Z, apex: kind === 'pass' ? 4.35 : 4.6 };
+    if (kind === 'pass') return { type: 'arc', x: dir * clamp(-2 + dx * 0.034, -5.5, -0.8), y: y(0, WIDE - 0.7), z: CONTACT.set.z, apex: 4.35 }; // to your partner by the net
+    // set: up and down the screen slides it along the net; pull back for a high one, push forward for a quick one
+    if (dx > 78) return { type: 'arc', x: dir * clamp(1.8 + (dx - 78) * 0.05, 1.8, HALF - 0.5), y: y(from.y * 0.5), z: BALL_R, apex: 3.9 }; // over on two!
+    return { type: 'arc', x: -dir * 1.1, y: y(from.y * 0.5, WIDE - 0.7), z: SPIKE_Z, apex: clamp(4.7 - dx * 0.03, QUICK, HIGH) };
   }
   flight(from: P3, shot: Shot, side: Side, speed = this.speedFrom(from.z, this.skill[side])): Ball {
     return shot.type === 'hit' ? this.line(from, shot, speed) : this.arc(from, shot, shot.apex, shot.g);
@@ -259,8 +269,23 @@ export class Sim {
   move(dx: number, dy: number): void {
     this.raw = { dx, dy };
     this.drag = { dx: dx - this.base.dx, dy: dy - this.base.dy };
+    if (this.slideFrom && Math.hypot(this.drag.dx, this.drag.dy) > 5) this.placed = true;
     if (this.slideFrom) this.digger.home = { x: clamp(this.slideFrom.x - (this.drag.dx * SLIDE) / 40, 1.8, 6.7), y: clamp(this.slideFrom.y - this.drag.dy * AIM_Y, -WIDE + 0.3, WIDE - 0.3) };
   }
+  /** Can you still change your block? Once their hitter is going up, it's set. */
+  get calling(): boolean {
+    const p = this.plan;
+    return !this.practice && !this.brain.you && (this.phase === 'rally' || this.phase === 'toss') && !!p && p.who.side === 'cpu' && p.kind !== 'serve' && !(p.kind === 'spike' && (p.who.air || p.t - this.t < JUMP_UP + 0.1));
+  }
+  setCall(c: Call): void { this.call.you = c; this.placed = false; if (this.plan?.kind === 'spike' && this.plan.who.side === 'cpu') this.digger.home = this.cover('you', this.plan); }
+  /** Where the blocker's hands go: on the ball's way from the hitter to the line, or across court. */
+  wallY(side: Side, q: { x: number; y: number }, call = this.call[side]): number {
+    const s = q.y >= 0 ? 1 : -1, k = Math.abs(q.x) / (Math.abs(q.x) + 4.8);
+    return clamp(lerp(q.y, call === 'line' ? s * (WIDE - 0.2) : -s * 1.7, k), -WIDE + 0.35, WIDE - 0.35);
+  }
+  /** And where the digger goes: behind the part the block leaves open. */
+  private cover(side: Side, q: { x: number; y: number }): { x: number; y: number } { const s = q.y >= 0 ? 1 : -1; return this.call[side] === 'line' ? { x: 4.6, y: -s * 2.1 } : { x: 4.8, y: s * 0.8 }; }
+
   /** Your hitter is up and hasn't swung: the moment to aim. */
   get hanging(): boolean { return this.mode === 'spike' && this.plan!.who.air && !this.plan!.who.swung; }
   get sliding(): boolean { return this.slideFrom !== null; }
@@ -285,18 +310,18 @@ export class Sim {
   /** Is the ball within reach of the hands that want it? */
   private reaches(p: Plan): boolean {
     const c = CONTACT[p.kind], w = p.who, b = this.ball, dir = dirOf(w.side), up = this.airborne(p);
-    if (this.t < w.downUntil || (up && (!w.air || w.swung))) return false;
+    if ((this.t < w.downUntil && !w.dive) || (up && (!w.air || w.swung))) return false;
     if (b.x * dir > 0.35) return false; // still on their side
     const d = Math.hypot(b.x - (w.x + dir * c.dx), b.y - w.y), dz = b.z - (up ? w.z + CONTACT.spike.z : p.z);
     if (Math.hypot(d, dz) <= c.reach) return true;
-    return !up && p.kind !== 'serve' && b.z < 1.25 && d <= c.reach + this.skill[w.side].dig; // full stretch
+    return !up && p.kind !== 'serve' && b.z < 1.25 && d <= c.reach + (w.dive ? 0.5 : this.skill[w.side].dig); // full stretch
   }
 
   // ---------- contact ----------
 
   private strike(p: Plan, shot: Shot | null, drag: Drag | null, err: number): void {
     const w = p.who, b = this.ball, dir = dirOf(w.side), sk = this.skill[w.side], c = CONTACT[p.kind], vIn = Math.hypot(b.vx, b.vy, b.vz), from: P3 = { x: b.x, y: b.y, z: b.z };
-    const off2 = Math.hypot(b.x - (w.x + dir * c.dx), b.y - w.y), ground = p.kind === 'pass' || p.kind === 'set' || p.kind === 'free', stretch = ground && off2 > c.reach;
+    const off2 = Math.hypot(b.x - (w.x + dir * c.dx), b.y - w.y), ground = p.kind === 'pass' || p.kind === 'set' || p.kind === 'free', stretch = ground && (off2 > c.reach || w.dive > 0);
     const ease = this.hard && p.used === 0 ? 1.4 : 1; // digging a spike: more forgiving, or nobody would
     let off = Math.abs(err) / ease;
     if (p.kind === 'spike') off = Math.max(Math.hypot(off2, b.z - (w.z + c.z)) * 0.17, (SPIKE_Z - b.z) * 0.26); // out of position or too low
@@ -322,28 +347,58 @@ export class Sim {
         s = { type: 'hit', x: dir * (poor ? Math.max(1, d - (Math.random() < 0.4 ? 1.6 : 0)) : Math.max(min, d)), y };
       } else s = { ...s, x: s.x + mx * 0.6, y };
       Object.assign(b, this.flight(from, s, w.side, speed));
-      if (w.side === 'you') { const l = this.landing(); this.habit = { x: lerp(this.habit.x, clamp(Math.abs(l.x), 2, HALF), 0.35), y: lerp(this.habit.y, clamp(l.y, -WIDE, WIDE), 0.35) }; }
+      if (w.side === 'you') { const l = this.landing(); this.tells.cross = lerp(this.tells.cross, l.y * from.y < 0 ? 1 : 0, 0.25); this.habit = { x: lerp(this.habit.x, clamp(Math.abs(l.x), 2, HALF), 0.35), y: lerp(this.habit.y, clamp(l.y, -WIDE, WIDE), 0.35) }; }
       this.hard = !roll;
       w.swung = true;
       this.pose(w, 'swing', 0.4);
       this.events.push({ type: 'spike', ...from, side: w.side, grade, roll, power: speed });
     } else {
-      const wild = (grade === 'perfect' ? 0.1 : grade === 'good' ? 0.55 : 1.35) + (p.kind === 'set' ? Math.max(0, Math.hypot(from.x, from.y) - 3) * 0.13 : 0) + // a long set is a hard set
-        (this.hard ? clamp((vIn - 10) * 0.07, 0, 0.7) : 0) + (shaken ? 0.3 : 0) + (stretch ? 0.4 : 0);
-      if (s.type === 'arc') s = { ...s, x: s.x + bell() * wild, y: clamp(s.y + bell() * wild, -WIDE - 1, WIDE + 1), apex: Math.max(b.z + 0.6, s.apex * (grade === 'perfect' ? 1 : grade === 'good' ? rand(0.92, 1.02) : rand(0.68, 0.9))) };
+      if (s.type === 'arc') s = this.stray(p, s, from, grade, clamp(err / ease / GOOD, -1.6, 1.6), (this.hard ? clamp((vIn - 10) * 0.07, 0, 0.7) : 0) + (shaken ? 0.3 : 0) + (stretch ? 0.35 : 0));
       Object.assign(b, this.flight(from, s, w.side));
       this.hard = false;
-      if (stretch) {
-        const a = Math.atan2(b.y - w.y, b.x - w.x);
-        w.downUntil = this.t + 0.65; w.vx = Math.cos(a) * 3.2; w.vy = Math.sin(a) * 3.2;
-        if (Math.abs(w.vx) > 0.6) w.face = Math.sign(w.vx);
-        this.pose(w, 'dive', 0.8);
-        this.events.push({ type: 'dive', x: w.x, y: w.y, z: 0, side: w.side });
-      } else this.pose(w, p.kind === 'set' && p.z > 1.8 ? 'set' : 'bump', 0.32);
+      if (w.dive) { // the last bit of reach, so the hands are on it
+        const far = Math.max(0, off2 - 0.35) / (off2 || 1);
+        w.x += (b.x - w.x - dir * c.dx) * far; w.y += (b.y - w.y) * far; w.dive = Math.min(w.dive, this.t);
+      }
+      else if (stretch) this.lunge(w, b.x - w.x, b.y - w.y, 3.2, 0, 0.65);
+      else this.pose(w, p.kind === 'set' && p.z > 1.8 ? 'set' : 'bump', 0.32);
       this.events.push({ type: p.kind as 'pass' | 'set' | 'free', ...from, side: w.side, grade });
     }
     this.assign();
     if (this.practice && w.side === 'cpu') this.finish('cpu', 'DUG!', 'HIT IT WHERE THEY AREN\'T');
+  }
+
+  /** What a touch does to the ball besides what you asked. e: how early (+) or late (-) it was, 1 being the edge of GOOD. */
+  private stray(p: Plan, s: Shot & { type: 'arc' }, from: P3, grade: Grade, e: number, extra: number): Shot {
+    const w = p.who, dir = dirOf(w.side), clean = grade === 'perfect', poor = grade === 'early' || grade === 'late', side = Math.random() < 0.5 ? -1 : 1, k = clean ? 0 : Math.abs(e);
+    let { x, y, apex } = s, z = s.z;
+    if (p.kind === 'free') { const m = clean ? 0.15 : poor ? 1.35 : 0.55; return { ...s, x: x + bell() * m, y: clamp(y + bell() * m, -WIDE - 1, WIDE + 1), apex: Math.max(from.z + 0.6, apex * (poor ? rand(0.68, 0.9) : 1)) }; }
+    if (p.kind === 'pass') {
+      const m = 0.12 + extra * (clean ? 0.7 : 1) + (poor ? 0.5 : 0);
+      x += dir * (e > 0 ? 1.05 : -1.35) * k + bell() * m; // too soon: it shoots at the net, low. Too late: it hangs back and drifts wide
+      y += side * k * rand(0.35, 1.15) + bell() * m;
+      apex += e > 0 ? -0.55 * k : 0.35 * k;
+      if (poor && Math.random() < 0.2 + extra * 0.25) y += side * rand(1.2, 2.6); // shanked
+      if (x * dir > -0.35) { if (poor) { x = dir * rand(0.7, 2.2); z = CONTACT.pass.z; apex = Math.max(3.5, apex); } else x = -dir * 0.4; } // over the net: a gift
+    } else {
+      // a set is only as good as the pass: on the run, off the forearms or from far away, it wanders
+      const run = clamp(Math.hypot(w.vx, w.vy) / 4, 0, 1.2), low = p.z < 1.8 ? 0.4 : 0, far = Math.max(0, Math.hypot(from.x - x, from.y - y) - 2.6) * 0.14, m = 0.08 + (run * 0.5 + low + far + extra) * (clean ? 0.55 : 1) + (poor ? 0.3 : 0);
+      x += dir * ((e > 0 ? 0.42 : -1.25) * k - Math.abs(bell()) * m * 0.9) + bell() * m * 0.35; // too soon: tight to the net. Too late: way off it
+      y = lerp(y, from.y, e < 0 ? Math.min(0.5, k * 0.3) : 0) + bell() * (m + k * 0.65) + (e > 0 ? Math.sign(y - from.y) * k * 0.5 : 0);
+      apex = apex * (1 - (e > 0 ? 0.14 : 0.07) * k) + bell() * m * 0.5;
+      if (x * dir > -0.3) { if (poor && Math.random() < 0.25) { x = dir * rand(0.5, 1.4); z = CONTACT.pass.z; } else x = -dir * 0.35; }
+    }
+    return { ...s, x, y: clamp(y, -WIDE - 1.4, WIDE + 1.4), z, apex: Math.max(from.z + 0.45, apex) };
+  }
+  /** Throw yourself at it. `fly`: seconds in the air; `down`: how long until you're back up. */
+  private lunge(w: Player, dx: number, dy: number, speed: number, fly: number, down: number): void {
+    const a = Math.atan2(dy, dx);
+    w.vx = Math.cos(a) * speed; w.vy = Math.sin(a) * speed;
+    w.dive = this.t + fly;
+    w.downUntil = this.t + down;
+    w.face = Math.abs(w.vx) > Math.abs(w.vy) * 0.8 ? Math.sign(w.vx) : dirOf(w.side);
+    this.pose(w, 'dive', down + 0.12);
+    this.events.push({ type: 'dive', x: w.x, y: w.y, z: 0, side: w.side });
   }
 
   private hitServe(w: Player, s: Shot, grade: Grade, from: P3): void {
@@ -369,17 +424,18 @@ export class Sim {
   private assign(): void {
     const b = this.ball, end = this.timeDown(BALL_R) ?? 0, here: Side = b.x < 0 ? 'you' : 'cpu', tn = b.vx ? -b.x / b.vx : -1;
     const over = tn > 0 && tn < end && this.at(tn).z >= NET_TOP, to = over ? other(here) : here, fresh = to !== this.side, used = fresh ? 0 : this.touches, serve = this.lastKind === 'serve';
+    const rushed = this.lastKind === 'spike' && this.ai.hang < 1.05 ? 1.7 : 1; // off a quick set: their digger isn't ready
     this.plan = null;
     this.blockAt = null;
-    this.ai = { err: bell() * this.skill[to].err, jump: bell() * 0.03, seen: false, shade: rand(-0.45, 0.45) };
+    this.ai = { err: bell() * this.skill[to].err, jump: bell() * 0.03, seen: false, fake: Math.random() < this.skill[other(to)].smart * 0.6, hang: 1 };
     this.base = this.raw;
     this.drag = { dx: 0, dy: 0 };
-    if (to === 'you') this.slideFrom = null; // a finger that was moving your digger is now ready to dig
+    if (to === 'you') { this.slideFrom = null; this.placed = false; } // a finger that was moving your digger is now ready to dig
     if (used >= 3) return;
     let best = -Infinity;
     for (const w of this.team(to)) {
       if (!fresh && w === this.last) continue;
-      w.reactAt = this.t + (!fresh ? 0.04 : (this.lastKind === 'spike' && !this.hard && !this.hitWall) || this.lastKind === 'block' ? this.skill[to].fooled : this.skill[to].react * (this.crisp && !this.hitWall ? 1.5 : 1));
+      w.reactAt = this.t + (!fresh ? 0.04 : (this.lastKind === 'spike' && !this.hard && !this.hitWall) || this.lastKind === 'block' ? this.skill[to].fooled : this.skill[to].react * rushed * (this.crisp && !this.hitWall ? 1.5 : 1));
       const p = this.planFor(w, used), run = flat({ x: p.x - dirOf(to) * CONTACT[p.kind].dx, y: p.y }, w) / this.skill[to].speed;
       const slack = p.t - this.t - run - Math.max(0, w.downUntil - this.t) - (w.air ? 0.5 : 0) - (w.role === 'net' && fresh && !serve ? 0.25 : 0);
       if (slack > best) { best = slack; this.plan = p; }
@@ -387,9 +443,16 @@ export class Sim {
     const l = this.landing();
     if (this.plan && this.brain[to] && fresh && !this.hitWall && (Math.abs(l.x) > HALF + 0.35 || Math.abs(l.y) > WIDE + 0.35)) this.plan = null; // the CPU lets it go out
     const q = this.plan as Plan | null;
-    if (q?.kind === 'spike') { // their digger gets ready for it, a little across from the hitter
-      const d = this.diggerOf(other(to)), g = to === 'you' ? this.guess() : { x: d.home.x, y: 0 };
-      if (!this.slideFrom || to === 'you') d.home = { x: g.x, y: clamp(g.y - q.y * 0.35, -2.4, 2.4) };
+    if (q?.kind !== 'spike') return;
+    this.ai.hang = q.t - this.t;
+    const foe = other(to), d = this.diggerOf(foe), sk = this.skill[foe];
+    if (this.brain[foe]) { // they pick a block too, and learn what you like
+      this.call[foe] = Math.random() < lerp(0.5, this.tells.cross, foe === 'cpu' ? sk.smart : 0) ? 'cross' : 'line';
+      const c = this.cover(foe, q), g = this.guess();
+      d.home = foe === 'cpu' ? { x: lerp(c.x, g.x, 0.5), y: clamp(lerp(c.y, g.y, 0.3), -2.4, 2.4) } : c;
+    } else {
+      this.tells.line = lerp(this.tells.line, this.call.you === 'line' ? 1 : 0, 0.3);
+      if (!this.placed && !this.slideFrom) d.home = this.cover(foe, q);
     }
   }
 
@@ -448,7 +511,7 @@ export class Sim {
     Object.assign(b, this.arc({ x: b.x, y: b.y, z: 1.5 }, { x: jump ? -dir * (HALF + 0.35) : s.x + dir * 0.4, y: b.y, z }, jump ? 5 : 3.3));
     const t = this.timeDown(z)!;
     this.plan = { who: s, kind: 'serve', t: this.t + t, x: this.at(t).x, y: b.y, z, used: 0 };
-    this.ai = { err: bell() * this.skill[s.side].err * 0.6, jump: 0, seen: false, shade: 0 };
+    this.ai = { err: bell() * this.skill[s.side].err * 0.6, jump: 0, seen: false, fake: false, hang: 1 };
     this.pose(s, 'toss', 0.45);
     this.events.push({ type: 'toss', x: b.x, y: b.y, z: b.z, side: s.side });
   }
@@ -507,18 +570,19 @@ export class Sim {
     if (left > this.ai.err || !this.reaches(p)) { if (left < -0.25 && p.kind !== 'serve') this.plan = null; return; }
     let shot: Shot | null = null;
     if (p.kind === 'serve') shot = { type: 'hit', x: dir * rand(4, HALF - 0.7), y: rand(-WIDE + 0.6, WIDE - 0.6) };
-    else if (p.kind === 'set') { const y = Math.random() < sk.smart ? rand(1.2, 2.7) * (this.wallOf(other(w.side)).y > 0 ? -1 : 1) : rand(-1.5, 1.5); shot = { type: 'arc', x: -dir * 1.1, y, z: SPIKE_Z, apex: 4.6 }; }
+    else if (p.kind === 'set') { const y = rand(0.9, 2.6) * (Math.random() < 0.5 + sk.smart * 0.3 ? Math.sign(this.ball.y || 1) : -Math.sign(this.ball.y || 1)); shot = { type: 'arc', x: -dir * 1.1, y, z: SPIKE_Z, apex: rand(4.3, 5.3) }; }
     this.strike(p, shot, null, -this.ai.err);
   }
-  /** Look at a few spots and take the one that's furthest from the digger and clear of the block. */
+  /** Line or cross? If they can see your block they go the other way; if not they guess, and learn what you like to call. */
   private chooseHit(w: Player): Shot {
     const dir = dirOf(w.side), sk = this.skill[w.side], foe = other(w.side), dig = this.diggerOf(foe), wall = this.wallOf(foe), from = this.ball, up = wall.air && wall.z > 0.3, speed = this.speedFrom(from.z, sk);
+    const s = from.y >= 0 ? 1 : -1, sees = Math.random() < sk.sees, cross = Math.random() < lerp(0.5, this.tells.line, w.side === 'cpu' ? sk.smart * 0.9 : 0);
     let best: Shot | null = null, top = -Infinity;
-    for (let i = 0; i < 1 + Math.round(sk.smart * 4); i++) {
-      const y = rand(-WIDE + 0.45, WIDE - 0.45), min = this.steepest(from, y, dir, speed);
+    for (let i = 0; i < 2 + Math.round(sk.smart * 4); i++) {
+      const y = (sees ? Math.random() < 0.5 : cross) ? -s * rand(0, WIDE - 0.45) : s * rand(1.5, WIDE - 0.4), min = this.steepest(from, y, dir, speed);
       if (min === null) break;
-      const x = dir * rand(min, HALF - 0.4), into = up && Math.abs(this.overNet(this.line(from, { x, y }, speed)).y - wall.y) < BLOCK_WIDE;
-      const v = Math.min(3.6, flat({ x, y }, dig)) - (into && Math.random() < sk.sees ? 3 : 0);
+      const x = dir * rand(min, HALF - 0.4), into = up && Math.abs(this.overNet(this.line(from, { x, y }, speed)).y - wall.y) < BLOCK_WIDE[this.call[foe]];
+      const v = Math.min(3.6, flat({ x, y }, dig)) - (into && sees ? 3 : 0);
       if (v > top) { top = v; best = { type: 'hit', x, y }; }
     }
     if (best && top > 0.4 && Math.random() > 0.08) return best;
@@ -526,10 +590,10 @@ export class Sim {
     return { type: 'arc', x: dir * (deep ? rand(4.8, 6.2) : rand(1.8, 3)), y: clamp(-Math.sign(dig.y || 1) * rand(0.5, 2.8), -WIDE + 0.4, WIDE - 0.4), z: BALL_R, apex: Math.max(from.z + 0.4, 3.6), g: ROLL_G };
   }
 
-  /** The other side's blocker, watching the hitter leave the sand. */
+  /** The other side's blocker, watching the hitter leave the sand. A quick set beats them up there; a high one gives them time. */
   private thinkBlock(w: Player): void {
     const s = other(w.side), sk = this.skill[s], b = this.wallOf(s);
-    if (w.air && !this.ai.seen) { this.ai.seen = true; this.blockAt = Math.random() < sk.block ? this.t + Math.max(0, sk.blockLag + bell() * 0.15) : null; }
+    if (w.air && !this.ai.seen) { this.ai.seen = true; this.blockAt = Math.random() < sk.block * clamp(this.ai.hang - 0.25, 0.35, 1.25) ? this.t + Math.max(0, sk.blockLag + bell() * 0.15) : null; }
     if (this.blockAt !== null && this.t >= this.blockAt) { this.blockAt = null; if (Math.abs(b.x) < 1.4) this.leap(b, -dirOf(s) * 0.5, b.y); }
   }
 
@@ -538,18 +602,18 @@ export class Sim {
   private checkBlock(x0: number): boolean {
     const b = this.ball;
     if (this.lastKind !== 'spike' || this.hitWall) return false;
-    const w = this.wallOf(other(this.side)), wall = dirOf(w.side) * 0.12, wide = Math.abs(b.y - w.y); // hands over the net
-    if ((x0 - wall) * (b.x - wall) > 0 || !w.air || w.z < 0.12 || Math.abs(w.x) > 1.1 || wide > BLOCK_WIDE) return false;
+    const w = this.wallOf(other(this.side)), wall = dirOf(w.side) * 0.12, wide = Math.abs(b.y - w.y) / BLOCK_WIDE[this.call[w.side]]; // hands over the net; 1 is the edge of their reach
+    if ((x0 - wall) * (b.x - wall) > 0 || !w.air || w.z < 0.12 || Math.abs(w.x) > 1.1 || wide > 1) return false;
     const over = w.z + BLOCK_HAND - b.z, crisp = this.crisp;
     if (over < -0.02 || b.z < NET_TOP - 0.1) return false;
-    if (crisp && wide > BLOCK_WIDE * 0.6) return false; // hit too cleanly for a hand at full stretch
+    if (crisp && wide > 0.6) return false; // hit too cleanly for a hand at full stretch
     this.hitWall = true;
-    if (over > (crisp ? 0.3 : 0.08) && wide < BLOCK_WIDE * (crisp ? 0.3 : 0.8)) { // stuffed
+    if (over > (crisp ? 0.3 : 0.14) && wide < (crisp ? 0.25 : 0.45) && Math.abs(w.vz) < 2.2) { // square to it, at the top of the jump: stuffed
       b.x = x0; b.vx *= -rand(0.25, 0.45); b.vy = b.vy * 0.4 + rand(-1, 1); b.vz = -rand(5.5, 9); b.g = G;
       this.side = w.side; this.touches = 3; this.lastKind = 'block'; this.last = w;
       this.events.push({ type: 'stuff', x: b.x, y: b.y, z: b.z, side: w.side });
     } else { // off the fingertips: up and slower, still in play
-      b.vx *= rand(0.25, 0.4); b.vy += (Math.sign(b.y - w.y) || 1) * rand(0.3, 2.4); b.vz = rand(4, 6); b.g = G;
+      b.vx *= rand(0.25, 0.4); b.vy += (Math.sign(b.y - w.y) || 1) * rand(0.3, 3.4); b.vz = rand(3.6, 6); b.g = G;
       this.events.push({ type: 'touchblock', x: b.x, y: b.y, z: b.z, side: w.side });
     }
     this.hard = false;
@@ -627,8 +691,13 @@ export class Sim {
       if (p.z <= 0) { p.z = 0; p.air = false; p.vz = 0; p.vx *= 0.3; p.vy *= 0.3; if (this.phase !== 'dead') this.pose(p, 'land', 0.18); }
       return;
     }
-    if (this.t < p.downUntil) { p.x += p.vx * dt; p.y += p.vy * dt; p.vx *= Math.exp(-6 * dt); p.vy *= Math.exp(-6 * dt); return; }
+    if (this.t < p.downUntil) { const late = this.t - p.dive, f = late < 0 ? 1 : Math.exp(-7 * dt); p.z = !p.dive ? 0 : late < 0 ? 0.5 * Math.sin(((this.t - p.poseAt) / (p.dive - p.poseAt)) * Math.PI * 0.5) : Math.max(0, 0.5 - 8 * late * late); p.x += p.vx * dt; p.y += p.vy * dt; p.vx *= f; p.vy *= f; if (p.x * dir > -0.3) p.x = -dir * 0.3; return; }
+    p.dive = p.z = 0;
     if (this.phase === 'dead') { p.vx = p.vy = 0; if (p.pose === 'cheer') p.z = Math.abs(Math.sin(this.t * 7 + p.home.x)) * 0.25; return; }
+    if (mine && soon < 0.24 && soon > -0.1 && this.t >= p.reactAt && this.plan!.z < 1.8 && this.phase === 'rally' && (this.brain[p.side] || this.holding || this.queued)) { // legs won't get there: dive
+      const q = this.plan!, c = CONTACT[q.kind], dx = q.x - p.x - dir * c.dx, dy = q.y - p.y, gap = Math.hypot(dx, dy);
+      if (gap - this.legs(p.side) * Math.max(0, soon) * 0.9 > c.reach * 0.75 && gap <= c.reach + this.skill[p.side].dig) { const fly = Math.max(0.09, soon); this.lunge(p, dx, dy, Math.min(12, (gap - 0.25) / fly), fly, fly + 0.6); return; }
+    }
     const goal = this.goalFor(p), gx = goal.x - p.x, gy = goal.y - p.y, d = Math.hypot(gx, gy) || 1, top = this.legs(p.side) * (this.t < p.poseUntil && p.pose !== 'platform' && p.pose !== 'hands' ? 0.45 : 1);
     const v = this.t < p.reactAt && mine ? 0 : Math.min(top, d * 9), wx = (gx / d) * v - p.vx, wy = (gy / d) * v - p.vy, w = Math.hypot(wx, wy) || 1, a = Math.min(w, ACCEL * dt);
     p.vx += (wx / w) * a; p.vy += (wy / w) * a;
@@ -644,7 +713,7 @@ export class Sim {
   }
 
   /** Long rallies tire everyone, so they end. */
-  private legs(s: Side): number { return this.skill[s].speed * clamp(1 - (this.crossings - 3) * 0.08, 0.35, 1); }
+  private legs(s: Side): number { return this.skill[s].speed * clamp(1 - (this.crossings - 2) * 0.08, 0.35, 1); }
   private goalFor(p: Player): { x: number; y: number } {
     const dir = dirOf(p.side), q = this.plan;
     if (this.phase === 'serve') return p === this.server && !this.practice ? { x: this.serveSpot(), y: p.y } : p;
@@ -652,10 +721,10 @@ export class Sim {
     if (!q) return p;
     if (q.who === p) {
       if (q.kind !== 'spike') return { x: q.x - dir * CONTACT[q.kind].dx, y: q.y };
-      return { x: q.x - dir * (q.t - this.t > 0.8 ? 2.6 : 1.1), y: q.y }; // wait back, then run in
+      return { x: q.x - dir * (q.t - this.t > 0.7 ? 2.2 : 1.1), y: q.y }; // wait back, then run in
     }
-    if (q.who.side === p.side) return q.used === 0 ? { x: -dir * 1.95, y: 0 } : q.used === 1 ? { x: -dir * 3.7, y: clamp(p.y, -2, 2) } : { x: -dir * 3.2, y: q.y * 0.4 };
-    if (p.role === 'net') return { x: -dir * 0.55, y: q.kind === 'spike' ? q.y * 0.88 + (this.brain[p.side] ? this.ai.shade : 0) : 0 };
+    if (q.who.side === p.side) return q.used === 0 ? { x: -dir * 1.95, y: 0 } : q.used === 1 ? { x: -dir * 3.3, y: clamp(p.y, -2, 2) } : { x: -dir * 3.2, y: q.y * 0.4 };
+    if (p.role === 'net') return { x: -dir * 0.55, y: q.kind === 'spike' ? this.wallY(p.side, q, this.brain[p.side] && this.ai.fake && q.t - this.t > 0.62 ? (this.call[p.side] === 'line' ? 'cross' : 'line') : undefined) : 0 }; // good ones show you one and take the other
     const to = this.brain[p.side] && this.hanging && this.holding ? this.aimSpot() : null, k = this.skill[p.side].reads; // reading your aim
     if (to && k) return { x: p.x + clamp(to.x - p.x, -k, k) * 0.1, y: p.y + clamp(to.y - p.y, -k, k) * 0.1 };
     return { x: -dir * p.home.x, y: p.home.y };
@@ -663,11 +732,12 @@ export class Sim {
   private aimSpot(): { x: number; y: number } | null { const s = this.shotFor('spike', this.drag, this.plan!, 'you'); return this.drag.dx || this.drag.dy ? s : null; }
 
   /** Where the ball would go if you let go now, for the dotted line. */
-  preview(): { flight: Ball; secs: number; land: P3; kind: Kind; soft: boolean } | null {
+  preview(): { flight: Ball; secs: number; land: P3; spot: P3; kind: Kind; soft: boolean; apex: number } | null {
     const p = this.plan, m = this.mode, b = this.ball;
     if (!p || (m !== 'hit' && m !== 'spike') || (p.kind === 'spike' && (!p.who.air || p.who.swung))) return null;
     const from: P3 = (p.kind === 'spike' ? this.reaches(p) : this.t > p.t) ? b : p, shot = this.shotFor(p.kind, this.drag, from, 'you');
     const flight = p.kind === 'serve' ? this.serveFlight(from, shot, 18) : this.flight(from, shot, 'you'), z = shot.type === 'arc' ? shot.z : BALL_R;
-    return { flight, secs: this.timeDown(z, flight) ?? 0, land: this.landing(flight), kind: p.kind, soft: shot.type === 'arc' };
+    const secs = this.timeDown(z, flight) ?? 0;
+    return { flight, secs, land: this.landing(flight), spot: this.at(secs, flight), kind: p.kind, soft: shot.type === 'arc', apex: shot.type === 'arc' ? shot.apex : 0 };
   }
 }

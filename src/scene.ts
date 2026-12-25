@@ -102,6 +102,7 @@ export function drawSky(ctx: Ctx, v: View, beach: Beach): void {
   if (made?.key !== `${v.h}${beach}`) made = build(v.h, v.ground - FAR, beach);
   ctx.drawImage(made.sky, 0, -v.lift);
 }
+/** Sea and crowd: a long way off, so they barely move, and never shake. */
 export function drawBeach(ctx: Ctx, v: View, beach: Beach, clock: number, hype: number): void {
   const base = v.ground - FAR;
   if (!made) return;
@@ -111,10 +112,10 @@ export function drawBeach(ctx: Ctx, v: View, beach: Beach, clock: number, hype: 
   ctx.drawImage(made.sea, seaX, base - 136);
   ctx.fillStyle = A.glint;
   for (let i = 0; i < 26; i++) { const t = clock * 0.9 + i * 1.7, k = Math.sin(t); if (k > 0.55) ctx.fillRect(Math.round((i * 97) % W), Math.round(base - 92 + ((i * 31) % 44)), Math.round(k * 6), 1); }
-  const jig = hype > 0 ? Math.round(Math.abs(Math.sin(clock * 11)) * hype * 4) : 0; // the crowd jumps on big points
-  ctx.drawImage(made.back, (W - SPAN) / 2 + at(0.8), -jig);
-  drawFloor(ctx, v, beach, made.sand);
+  const jig = hype > 0 ? Math.round(Math.abs(Math.sin(clock * 11)) * hype * 2) : 0; // the crowd jumps on big points
+  ctx.drawImage(made.back, (W - SPAN) / 2 + at(0.87 * v.zoom), -jig); // in step with the sand it stands on
 }
+export function drawSand(ctx: Ctx, v: View, beach: Beach): void { if (made) drawFloor(ctx, v, beach, made.sand); }
 
 /** The sand in perspective, a strip at a time, then the court lines. */
 function drawFloor(ctx: Ctx, v: View, beach: Beach, sand: HTMLCanvasElement): void {
@@ -177,6 +178,20 @@ export function shadow(ctx: Ctx, x: number, y: number, w: number, a: number): vo
   ctx.fillStyle = `rgba(60,28,60,${a})`;
   const r = Math.max(2, Math.round(w)), h = Math.max(1, Math.round(w * 0.28));
   for (let j = -h; j <= h; j++) { const q = Math.round(r * Math.sqrt(1 - (j / (h + 0.5)) ** 2)); ctx.fillRect(Math.round(x) - q, Math.round(y) + j, q * 2, 1); }
+}
+/** A ring lying on the sand, r across. */
+export function flatRing(ctx: Ctx, x: number, y: number, r: number, c: string): void {
+  for (const [q, f] of [[2, C.ink], [0, c]] as const) { ctx.fillStyle = f; for (let i = 0; i < 40; i++) { const t = (i / 40) * Math.PI * 2; ctx.fillRect(Math.round(x + Math.cos(t) * r) - 1 - q / 2, Math.round(y + Math.sin(t) * r * 0.42) - 1 - q / 2, 2 + q, 2 + q); } }
+}
+/** The part of the court a block takes away: from the hitter, past the blocker's hands, onto the sand. */
+export function blockShade(ctx: Ctx, v: View, q: { x: number; y: number }, wall: number, wide: number, c: string): void {
+  const dir = q.x > 0 ? -1 : 1, far = Math.abs(q.x) || 1;
+  ctx.fillStyle = c;
+  ctx.beginPath();
+  const edge: [number, number][] = [];
+  for (const [s, from, to] of [[-1, 0, 12], [1, 12, 0]]) for (let i = from; i !== to + Math.sign(to - from); i += Math.sign(to - from)) { const X = (i / 12) * HALF, y = clamp(q.y + ((wall + s * wide - q.y) * (far + X)) / far, -WIDE, WIDE); edge.push([sx(v, dir * X, y), sy(v, 0, y)]); }
+  edge.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+  ctx.fill();
 }
 /** A pixel ring. */
 export function ring(ctx: Ctx, x: number, y: number, r: number, thick: number, c: string): void {

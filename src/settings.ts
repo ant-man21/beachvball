@@ -13,7 +13,7 @@ export const OPTIONS: Options = {
   sound: { label: 'SOUND', values: [['on', 'ON'], ['off', 'OFF']] },
 };
 export const SPEED: Record<Settings['speed'], number> = { slow: 0.78, normal: 0.95, fast: 1.12 };
-const KEY = 'beachvball.settings.3', SEEN = 'beachvball.seen.4';
+const KEY = 'beachvball.settings.3', SEEN = 'beachvball.seen.5';
 const DEFAULTS: Settings = { level: 'rookie', target: '7', speed: 'normal', beach: 'noon', rings: 'easy', sound: 'on' };
 
 export function loadSettings(): Settings {
@@ -37,7 +37,7 @@ export function cycle(s: Settings, k: keyof Settings): void {
 export const valueName = (s: Settings, k: keyof Settings): string => (OPTIONS[k].values as [string, string][]).find(([id]) => id === s[k])![1];
 
 /** How often you've done each thing: its hint goes away once you've got it. */
-export type Move = 'serve' | 'soft' | 'pass' | 'set' | 'jump' | 'spike' | 'slide' | 'block';
+export type Move = 'serve' | 'call' | 'soft' | 'pass' | 'set' | 'jump' | 'spike' | 'slide' | 'block';
 export type Seen = Partial<Record<Move, number>>;
 export function loadSeen(): Seen { try { return JSON.parse(localStorage.getItem(SEEN) ?? '{}') as Seen; } catch { return {}; } }
 export function saveSeen(s: Seen): void { try { localStorage.setItem(SEEN, JSON.stringify(s)); } catch { /* ignore */ } }

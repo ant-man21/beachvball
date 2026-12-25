@@ -3,9 +3,9 @@ import { drawBody, ease, snap } from './body.ts';
 import { C, W } from './config.ts';
 import { drawText } from './font.ts';
 import { Match } from './match.ts';
-import { type View, ballArt, drawBeach, drawNet, drawSky, near, ring, sandOf, shadow, sx, sy, tintOf } from './scene.ts';
+import { type View, ballArt, blockShade, drawBeach, drawNet, drawSand, drawSky, flatRing, near, ring, sandOf, shadow, sx, sy, tintOf } from './scene.ts';
 import { type Move, OPTIONS, SPEED, type Settings, cycle, loadSeen, loadSettings, saveSeen, saveSettings, valueName } from './settings.ts';
-import { BUFFER, GOOD, type Grade, JUMP_UP, LEVELS, PERFECT, type P3, type Player, type ServeStyle, Sim, type SimEvent } from './sim.ts';
+import { BLOCK_WIDE, BUFFER, type Call, GOOD, type Grade, JUMP_UP, LEVELS, PERFECT, type P3, type Player, type ServeStyle, Sim, type SimEvent } from './sim.ts';
 import { Sound } from './sound.ts';
 import { type Vec, clamp, lerp, rand } from './util.ts';
 
@@ -16,6 +16,7 @@ interface Word extends P3 { text: string; age: number; c: string; scale: number 
 interface Wave extends P3 { age: number; r: number; c: string }
 
 const LEARNED = 4; // do a thing this often and its hint goes away
+const ZOOM = 0.8; // the whole court nearly fits, so the camera can stay still
 const HOLD = 1.6; // seconds to enjoy a point before the next serve
 const GRADE: Record<Grade, [string, string]> = { perfect: ['PERFECT!', C.green], good: ['GOOD', C.white], early: ['EARLY', C.orange], late: ['LATE', C.orange] };
 
@@ -36,7 +37,10 @@ export class Game {
   private style: ServeStyle = 'float'; // the serve you picked last
   tally = { hits: 0, kills: 0, run: 0, best: 0 };
   seen = loadSeen();
-  view: View = { h: 768, ground: 460, cam: 0, zoom: 1, lift: 0 };
+  view: View = { h: 768, ground: 460, cam: 0, zoom: 0.8, lift: 0 };
+  private pan = { cam: 0, zoom: 0 }; // how fast the camera is moving
+  private flying: Record<string, boolean> = {}; // who is in the middle of a dive
+  private call: Call = 'line'; // the block you picked last
   private sound = new Sound();
   private clock = 0;
   private finger: Vec | null = null;
@@ -83,11 +87,13 @@ export class Game {
     this.match.serving = 'you';
     this.tally = { hits: 0, kills: 0, run: 0, best: 0 };
     this.rally();
-    Object.assign(this.view, practice ? { cam: 1.2, zoom: 1 } : { cam: -0.9, zoom: 0.65 });
+    Object.assign(this.view, practice ? { cam: 0.45, zoom: ZOOM } : { cam: -0.7, zoom: 0.69 });
+    this.pan = { cam: 0, zoom: 0 };
     if (!practice) this.sound.whistle();
   }
   private rally(): void {
     this.sim.style = this.style;
+    this.sim.call.you = this.call;
     this.sim.start(this.match.serving, this.match.server);
     this.after = 0;
     this.hot = 0;
@@ -101,6 +107,7 @@ export class Game {
     this.finger = p;
     const b = this.buttons().find((q) => p.x >= q.x && p.x <= q.x + q.w && p.y >= q.y && p.y <= q.y + q.h);
     this.pressed = b?.id ?? null;
+    if (b && (b.id === 'line' || b.id === 'cross')) { this.call = b.id; this.sim.setCall(b.id); this.did('call'); this.sound.tick(); return; } // no waiting for the finger to lift
     if (b || this.screen !== 'play' || this.paused) return;
     if (this.sim.phase === 'dead') { if (this.after > 0.75) this.after = HOLD; return; } // tap to get on with it
     const m = this.sim.mode, up = this.sim.blocker.air;
@@ -140,11 +147,13 @@ export class Game {
     if (this.screen === 'over') return [{ id: 'play', x, y: h * 0.42, w, h: 58, label: 'REMATCH', big: true }, { id: 'menu', x, y: h * 0.42 + 68, w, h: 44, label: 'MENU' }];
     if (this.paused) { const y = h * 0.34; return [{ id: 'resume', x, y, w, h: 58, label: 'RESUME', big: true }, opt('speed', x, y + 72, w), opt('sound', x, y + 112, w), { id: 'menu', x, y: y + 156, w, h: 44, label: 'QUIT' }]; }
     const pause: Button = { id: 'pause', x: W - 52, y: 8, w: 44, h: 44, label: '' };
+    const bw = w / 2 - 6, by = h - 76, on = this.sim.style, c = this.sim.call.you;
+    if (this.sim.calling) return [pause, { id: 'line', x, y: by, w: bw, h: 52, label: '1 LINE', on: c === 'line' }, { id: 'cross', x: x + bw + 12, y: by, w: bw, h: 52, label: '2 CROSS', on: c === 'cross' }]; // their ball: pick your block
     if (this.sim.mode !== 'serve') return [pause];
-    const bw = w / 2 - 6, by = h - 76, on = this.sim.style; // your serve: pick one
     return [pause, { id: 'float', x, y: by, w: bw, h: 52, label: 'FLOAT', on: on === 'float' }, { id: 'jump', x: x + bw + 12, y: by, w: bw, h: 52, label: 'JUMP', on: on === 'jump' }];
   }
   private click(id: string): void {
+    if (id === 'line' || id === 'cross') return; // done when it was pressed
     if (id in OPTIONS) { cycle(this.settings, id as keyof Settings); saveSettings(this.settings); this.sound.on = this.settings.sound === 'on'; this.sound.unlock(); }
     else if (id === 'float' || id === 'jump') { this.style = id; this.sim.pickServe(id); }
     else if (id === 'play') this.play();
@@ -164,7 +173,8 @@ export class Game {
     if (this.screen !== 'play' || !p) return 1;
     if (s.phase === 'toss') return p.who.side === 'you' && p.t - s.t < 0.35 ? 0.7 : 1;
     if (s.hanging) return 0.5;
-    if (p.who.side === 'you' && p.used === 0 && s.hard) return 0.62; // digging a spike
+    if (p.who.side === 'you' && p.who.dive > s.t) return 0.45; // full stretch
+    if (p.who.side === 'you' && p.used === 0 && s.hard) return 0.6; // digging a spike
     if (p.who.side === 'cpu' && p.kind === 'spike' && p.who.air) return 0.7;
     return 1;
   }
@@ -183,6 +193,11 @@ export class Game {
     for (const e of s.events) this.happened(e);
     s.events = [];
     for (const p of s.players) ease(p, s.t, step, s.holding && s.plan?.who === p);
+    for (const p of s.players) { // a dive ends in a spray of sand
+      const up = p.dive > 0 && p.z > 0;
+      if (this.flying[p.id] && !up) { this.puff({ x: p.x + p.face * 0.6, y: p.y }, 20, 2.8); this.dents.push({ x: p.x, y: p.y, r: 15 }); if (this.screen === 'play') this.sound.sand(false); }
+      this.flying[p.id] = up;
+    }
     this.effects(step);
     this.follow(dt);
     if (s.phase === 'dead') {
@@ -213,24 +228,27 @@ export class Game {
       this.hot = e.roll ? 0 : k;
       this.kmh = Math.round(e.power * 3.6);
       this.trail = [];
-      if (!e.roll) { this.stop = 0.03 + k * 0.07; this.shake = 2 + k * 5; this.star(e, 8 + k * 14); if (w) this.flash[w.id] = 0.04; }
+      if (!e.roll) { this.stop = 0.03 + k * 0.07; this.shake = k * 3; this.star(e, 8 + k * 14); if (w) this.flash[w.id] = 0.04; }
       if (w) snap(w);
       this.waves.push({ x: e.x, y: e.y, z: e.z, age: 0, r: e.roll ? 16 : 26 + k * 26, c: k === 1 ? C.yellow : C.white });
       if (live) { if (e.roll) snd.set(true); else snd.spike(k); if (mine && k === 1 && !e.roll) navigator.vibrate?.(25); }
       say(e.grade);
       if (mine && live) this.did(e.roll ? 'soft' : 'spike');
     } else if (e.type === 'pass' || e.type === 'set' || e.type === 'free') {
-      const g = e.grade ?? 'good';
+      const g = e.grade ?? 'good', dig = e.type === 'pass' && this.hot > 0, dived = s.last?.pose === 'dive';
       this.hot = 0;
       this.waves.push({ x: e.x, y: e.y, z: e.z, age: 0, r: g === 'perfect' ? 30 : 18, c: g === 'perfect' && mine ? C.green : C.white });
       if (e.type !== 'set') this.puff(s.last ?? e, 3, 0.8);
       if (live) { if (e.type === 'set') snd.set(g === 'perfect'); else snd.bump(g === 'perfect'); }
-      say(g);
+      if (mine && live && dig && (g === 'perfect' || g === 'good')) { // you got a spike up
+        this.words.push({ text: dived ? 'WHAT A DIG!' : 'DIG!', x: e.x, y: e.y, z: e.z + 0.9, age: 0, c: C.yellow, scale: 4 });
+        this.stop = dived ? 0.07 : 0.04; this.hype = dived ? 0.5 : 0.25; snd.crowd(dived ? 0.5 : 0.2);
+      } else say(g);
       if (mine && live && !this.practice) this.did(e.type === 'set' ? 'set' : 'pass');
     } else if (e.type === 'serve') {
       const jump = e.style === 'jump', k = e.grade === 'perfect' ? 1 : e.grade === 'good' ? 0.6 : 0.25;
       this.hot = jump ? k : 0; this.kmh = Math.round(e.power * 3.6); this.trail = [];
-      if (jump) { this.stop = 0.03 + k * 0.05; this.shake = 2 + k * 3; this.star(e, 6 + k * 10); }
+      if (jump) { this.stop = 0.03 + k * 0.05; this.shake = k * 2; this.star(e, 6 + k * 10); }
       if (s.last) snap(s.last);
       this.waves.push({ x: e.x, y: e.y, z: e.z, age: 0, r: jump ? 26 + k * 20 : 20, c: k === 1 ? C.yellow : C.white });
       if (live) { if (jump) snd.spike(k); else snd.bump(k === 1); }
@@ -238,12 +256,12 @@ export class Game {
       if (mine && live) this.did('serve');
     } else if (e.type === 'toss') { if (live) snd.jump(); }
     else if (e.type === 'wobble') { this.waves.push({ x: e.x, y: e.y, z: e.z, age: 0, r: 13, c: C.sky }); if (live) snd.wobble(); }
-    else if (e.type === 'dive') { this.puff(e, 14, 2.4); this.dents.push({ x: e.x, y: e.y, r: 13 }); }
+    else if (e.type === 'dive') { this.puff(e, 12, 2); if (live) snd.jump(); }
     else if (e.type === 'whiff') { if (live) snd.miss(); this.words.push({ text: 'MISSED', x: e.x, y: e.y, z: e.z, age: 0, c: C.hot, scale: 3 }); }
     else if (e.type === 'net') { this.netShake = 1; this.hot = 0; if (live) snd.net(); }
     else if (e.type === 'stuff' || e.type === 'touchblock') {
       const big = e.type === 'stuff';
-      this.stop = big ? 0.1 : 0.04; this.shake = big ? 7 : 3; this.hot = 0; this.netShake = 0.5;
+      this.stop = big ? 0.1 : 0.04; this.shake = big ? 4 : 1; this.hot = 0; this.netShake = 0.5;
       this.star(e, big ? 20 : 9);
       this.waves.push({ x: e.x, y: e.y, z: e.z, age: 0, r: big ? 48 : 26, c: C.white });
       if (live) snd.block();
@@ -251,7 +269,7 @@ export class Game {
     } else if (e.type === 'land') {
       this.puff(e, e.hard ? 34 : 12, e.hard ? 4.6 : 2);
       this.dents.push({ x: e.x, y: e.y, r: e.hard ? 11 : 7 });
-      if (e.hard) { this.shake = 8; this.stop = 0.05; }
+      if (e.hard) { this.shake = 4; this.stop = 0.05; }
       if (live) snd.sand(e.hard);
     }
     if (this.dents.length > 14) this.dents.shift();
@@ -281,13 +299,12 @@ export class Game {
   /** The camera looks where the next thing happens. */
   private follow(dt: number): void {
     const s = this.sim, p = s.plan;
-    let to = this.view.cam, zoom = 1;
-    if (s.phase === 'serve' || s.phase === 'toss') { const jump = s.style === 'jump'; to = this.practice ? 1.2 : (jump ? 0.6 : s.phase === 'toss' ? 0.1 : 0.9) * (s.serving === 'cpu' ? 1 : -1); zoom = this.practice ? 1 : jump ? 0.58 : 0.65; } // pull back so you see both ends
-    else if (s.phase === 'dead') to = clamp(s.ball.x * 0.4, -1.9, 1.9);
-    else if (p) { const d = p.who.side === 'you' ? 1 : -1; to = d * (p.kind === 'spike' ? 1.6 : p.used === 0 ? -1.8 : -0.3); }
-    const k = 1 - Math.exp(-3.4 * dt);
-    this.view.cam = lerp(this.view.cam, to, k);
-    this.view.zoom = lerp(this.view.zoom, zoom, k);
+    let to = this.view.cam, zoom = ZOOM;
+    if (this.practice) to = 0.45;
+    else if (s.phase === 'serve' || s.phase === 'toss') { const jump = s.style === 'jump'; to = (jump ? 1 : 0.7) * (s.serving === 'cpu' ? 1 : -1); zoom = jump ? 0.65 : 0.69; } // back a little, so the server fits
+    else if (p) to = (p.who.side === 'you') === (p.kind === 'spike') ? 0.45 : -0.45; // a slow lean to the side it's heading for, once a side
+    // a soft spring: it never jerks
+    for (const [k, goal] of [['cam', to], ['zoom', zoom]] as const) { this.pan[k] += ((goal - this.view[k]) * 6.5 - this.pan[k] * 5.1) * dt; this.view[k] += this.pan[k] * dt; }
     this.view.lift = this.screen === 'title' ? 120 : 0;
   }
 
@@ -299,9 +316,13 @@ export class Game {
     ctx.imageSmoothingEnabled = false;
     ctx.fillStyle = sandOf(beach);
     ctx.fillRect(0, 0, W, v.h);
-    drawSky(ctx, v, beach); // stays put, so shaking never shows an edge
+    drawSky(ctx, v, beach);
+    ctx.translate(0, -v.lift);
+    drawBeach(ctx, v, beach, this.clock, this.hype); // only the court shakes
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.translate(Math.round(rand(-1, 1) * this.shake), Math.round(rand(-1, 1) * this.shake) - v.lift);
-    drawBeach(ctx, v, beach, this.clock, this.hype);
+    drawSand(ctx, v, beach);
+    if (play && this.rings) this.renderShade(ctx);
     for (const d of this.dents) shadow(ctx, sx(v, d.x, d.y), sy(v, 0, d.y), d.r * near(v, d.y), 0.15);
     for (const p of s.players) shadow(ctx, sx(v, p.x, p.y), sy(v, 0, p.y), (17 - p.z * 5) * near(v, p.y), 0.3);
     if (play) this.renderAim(ctx, true);
@@ -329,6 +350,14 @@ export class Game {
     if (!p) return null;
     if (p.who.side === 'you') return p.who;
     return p.kind === 'spike' && p.t - s.t < 0.7 && !s.sliding ? s.blocker : s.digger;
+  }
+
+  /** What the block takes away, on whichever side is about to be hit at. */
+  private renderShade(ctx: Ctx): void {
+    const s = this.sim, p = s.plan;
+    if (s.phase !== 'rally' || p?.kind !== 'spike' || this.practice) return;
+    const you = p.who.side === 'you', wall = you ? s.players[2] : s.blocker;
+    if (Math.abs(wall.x) < 1.3) blockShade(ctx, this.view, p, wall.y, BLOCK_WIDE[s.call[wall.side]], you ? 'rgba(200,40,70,0.2)' : 'rgba(30,70,200,0.2)');
   }
 
   private renderBall(ctx: Ctx): void {
@@ -368,7 +397,12 @@ export class Game {
     if (!a) return;
     const c = a.soft || a.kind === 'pass' || a.kind === 'set' ? C.white : C.yellow;
     if (ground) {
-      if (a.kind === 'pass' || a.kind === 'set') return;
+      if (a.kind === 'pass' || a.kind === 'set') { // where they'll meet it, on the sand: a trail to it, and a ring
+        const b = s.plan!, q = a.spot, x = sx(v, q.x, q.y), y = sy(v, 0, q.y);
+        for (let i = 1; i < 10; i++) { const t = i / 10, X = lerp(b.x, q.x, t), Y = lerp(b.y, q.y, t); ctx.fillStyle = 'rgba(60,28,60,0.4)'; ctx.fillRect(Math.round(sx(v, X, Y)) - 2, Math.round(sy(v, 0, Y)) - 1, 4, 2); }
+        flatRing(ctx, x, y, 15 * near(v, q.y) * 1.2, a.spot.x > 0 ? C.orange : C.white);
+        return;
+      }
       const k = near(v, a.land.y), x = Math.round(sx(v, a.land.x, a.land.y)), y = Math.round(sy(v, 0, a.land.y)), r = Math.round((14 + Math.sin(this.clock * 12) * 1.5) * k), m = a.soft ? C.white : C.red;
       for (const [q, f] of [[2, C.ink], [0, m]] as const) { // a cross in a ring, lying on the sand
         ctx.fillStyle = f;
@@ -379,7 +413,12 @@ export class Game {
     }
     const n = Math.max(6, Math.round(a.secs / 0.055)), roll = (this.clock * 3) % 1;
     for (let i = 0; i < n; i++) { const q = s.at(((i + roll) / n) * a.secs, a.flight), x = Math.round(sx(v, q.x, q.y)), z = Math.round(sy(v, q.z, q.y)); ctx.fillStyle = C.ink; ctx.fillRect(x - 3, z - 3, 6, 6); ctx.fillStyle = c; ctx.fillRect(x - 2, z - 2, 4, 4); }
-    if (a.kind === 'pass' || a.kind === 'set') { const q = s.at(a.secs, a.flight), x = sx(v, q.x, q.y), z = sy(v, q.z, q.y); ring(ctx, x, z, 9, 4, C.ink); ring(ctx, x, z, 9, 2, c); }
+    if (a.kind === 'pass' || a.kind === 'set') { // a post from the sand up to the hands shows how high and how far across
+      const q = a.spot, x = Math.round(sx(v, q.x, q.y)), z = Math.round(sy(v, q.z, q.y)), foot = Math.round(sy(v, 0, q.y));
+      for (let y = z + 12; y < foot - 2; y += 8) { ctx.fillStyle = C.ink; ctx.fillRect(x - 2, y - 1, 4, 6); ctx.fillStyle = C.white; ctx.fillRect(x - 1, y, 2, 4); }
+      ring(ctx, x, z, 9, 4, C.ink); ring(ctx, x, z, 9, 2, c);
+      if (a.kind === 'set') { const top = s.at(a.flight.vz / a.flight.g, a.flight), name = q.x > 0 ? 'OVER ON TWO' : a.apex > 5.3 ? 'HIGH' : a.apex < 4.4 ? 'QUICK' : ''; if (name) label(ctx, name, clamp(Math.round(sx(v, top.x, top.y)), 70, W - 70), Math.round(sy(v, top.z, top.y)) - 26, 3, C.yellow); }
+    }
   }
 
   private hint(): [Move, string, string] | null {
@@ -388,7 +427,8 @@ export class Game {
     if (s.phase === 'dead' || !p) return null;
     if (p.kind === 'serve') return p.who.side === 'you' ? ['serve', 'DRAG TO AIM', time] : null;
     if (m === 'spike') return !s.hanging ? ['jump', 'PRESS AND HOLD', 'TO JUMP'] : (this.seen.spike ?? 0) >= LEARNED ? ['soft', 'PULL BACK FOR A SOFT SHOT', 'OVER THE BLOCK'] : ['spike', 'DRAG TO THE SPOT YOU WANT', 'LET GO TO HIT IT!'];
-    if (m === 'hit') return p.kind === 'set' ? ['set', 'HOLD AND DRAG TO AIM THE SET', time] : ['pass', 'PRESS AND HOLD', time];
+    if (m === 'hit') return p.kind === 'set' ? ['set', 'DRAG UP OR DOWN ALONG THE NET', 'BACK FOR HIGH, FORWARD FOR QUICK'] : ['pass', s.hard ? 'HOLD TO DIG AND DIVE' : 'PRESS AND HOLD', time];
+    if (s.calling && (this.seen.call ?? 0) < LEARNED) return ['call', 'PICK A BLOCK: LINE OR CROSS', 'YOUR DIGGER COVERS THE REST'];
     if (m === 'block' && p.t - s.t < 0.8) return ['block', 'TAP TO BLOCK', 'AS THEY SWING'];
     return p.who.side === 'cpu' && !this.practice ? ['slide', 'SLIDE YOUR FINGER ANYWHERE', 'TO MOVE YOUR DIGGER'] : null;
   }

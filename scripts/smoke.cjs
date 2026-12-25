@@ -19,7 +19,7 @@ const check = (ok, what, extra = '') => { console.log(`${ok ? 'ok  ' : 'FAIL'} $
   const cdp = await ctx.newCDPSession(page), box = await page.locator('#game').boundingBox(), k = box.width / 432;
   const touch = (type, x, y) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [{ x: box.x + x * k, y: box.y + y * k }] });
   const tap = async (id) => { const b = await page.evaluate((q) => { const r = window.__game.buttons().find((n) => n.id === q); return [r.x + r.w / 2, r.y + r.h / 2]; }, id); await touch('touchStart', ...b); await touch('touchEnd'); };
-  const state = () => page.evaluate(() => { const g = window.__game, s = g.sim; return { screen: g.screen, mode: s.mode, phase: s.phase, style: s.style, air: !!s.plan?.who.air, drag: s.drag, touches: s.touches, last: s.last?.id, home: { ...s.digger.home }, up: s.blocker.air, paused: g.paused, t: s.t, level: g.settings.level, hits: g.tally.hits }; });
+  const state = () => page.evaluate(() => { const g = window.__game, s = g.sim; return { screen: g.screen, mode: s.mode, phase: s.phase, style: s.style, air: !!s.plan?.who.air, drag: s.drag, touches: s.touches, last: s.last?.id, home: { ...s.digger.home }, call: s.call.you, up: s.blocker.air, paused: g.paused, t: s.t, level: g.settings.level, hits: g.tally.hits }; });
   // waits for a moment in the rally, to the frame
   const when = (f, arg) => page.waitForFunction(f, arg, { timeout: 15000, polling: 'raf' });
   const shot = async (n) => { if (shots) await page.screenshot({ path: `${shots}/${n}.png` }); };
@@ -55,16 +55,19 @@ const check = (ok, what, extra = '') => { console.log(`${ok ? 'ok  ' : 'FAIL'} $
     got.swing = await when(() => window.__game.sim.touches === 3 || window.__game.sim.phase === 'dead').then(() => page.evaluate(() => window.__game.sim.last?.side === 'you'), () => false);
   }
   check(got.pass, 'letting go in time passes it'); check(got.set, 'letting go in time sets it'); check(got.jump, 'pressing makes the hitter jump'); check(got.aim, 'dragging aims the spike'); check(got.swing, 'letting go swings');
-  // their ball: slide the digger both ways, tap to block
-  let blocked = false;
-  for (let go = 0; go < 6 && !blocked; go++) {
+  // their ball: pick a block, slide the digger both ways, tap to block
+  let blocked = false, moved = null, calls = '';
+  for (let go = 0; go < 9 && !(blocked && moved); go++) {
     await page.evaluate(() => { const g = window.__game; g.sim.brain.you = true; g.match.serving = 'you'; g.rally(); g.sim.startAt = 0.1; });
     await when(() => window.__game.sim.phase === 'rally'); await page.evaluate(() => { window.__game.sim.brain.you = false; });
     if (!(await when(() => { const s = window.__game.sim; return s.phase === 'dead' || (s.mode === 'wait' && s.plan?.kind === 'set'); }).then(() => page.evaluate(() => window.__game.sim.phase === 'rally')))) continue;
-    if (!go) { const h0 = (await state()).home; await touch('touchStart', 200, 640); await touch('touchMove', 230, 610); s = await state(); check(s.home.x < h0.x - 0.6 && s.home.y < h0.y - 0.8, 'sliding moves your digger, both ways', JSON.stringify([h0, s.home])); await touch('touchEnd'); }
+    if (!moved) { const h0 = (await state()).home; await touch('touchStart', 200, 640); await touch('touchMove', 230, 610); s = await state(); moved = [h0, s.home]; await touch('touchEnd');
+      for (const c of ['cross', 'line']) { await tap(c); calls += (await state()).call + ' '; } await shot('6-call'); }
     if (!(await when(() => { const s = window.__game.sim; return s.phase === 'dead' || (s.mode === 'block' && s.plan.t - s.t < 0.3); }).then(() => page.evaluate(() => window.__game.sim.mode === 'block')))) continue;
-    await touch('touchStart', 200, 640); await page.waitForTimeout(50); blocked = (await state()).up; await shot('6-block'); await touch('touchEnd');
+    await touch('touchStart', 200, 640); await page.waitForTimeout(50); blocked = (await state()).up; await shot('7-block'); await touch('touchEnd');
   }
+  check(moved && moved[1].x < moved[0].x - 0.6 && moved[1].y < moved[0].y - 0.8, 'sliding moves your digger, both ways', JSON.stringify(moved));
+  check(calls === 'cross line ', 'the buttons pick your block', calls);
   check(blocked, 'tapping makes your blocker jump');
   await tap('pause'); s = await state(); await page.waitForTimeout(200); check(s.paused && (await state()).t === s.t, 'pause stops the game');
   await tap('menu'); check((await state()).screen === 'title', 'QUIT goes back to the menu');
