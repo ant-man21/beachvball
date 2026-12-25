@@ -7,7 +7,7 @@
     "dev": "vite --host",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --port 4173 --strictPort",
-    "balance": "node scripts/balance.ts",
+    "balance": "node scripts/tactics.ts 400",
     "test:smoke": "node scripts/smoke.cjs"
   },
   "devDependencies": {

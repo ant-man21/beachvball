@@ -2,18 +2,19 @@
 import type { Beach } from './art.ts';
 import type { Level } from './skill.ts';
 
-export interface Settings { level: Level; aim: 'pull' | 'aim'; speed: 'slow' | 'normal' | 'fast'; target: '7' | '11' | '21'; beach: Beach }
+export interface Settings { level: Level; drag: 'swipe' | 'pull'; coach: 'on' | 'off'; speed: 'slow' | 'normal' | 'fast'; target: '7' | '11' | '21'; beach: Beach }
 type Options = { [K in keyof Settings]: { label: string; values: [Settings[K], string][] } };
 export const OPTIONS: Options = {
   level: { label: 'OPPONENT', values: [['rookie', 'ROOKIE'], ['pro', 'PRO'], ['allpro', 'ALL-PRO']] },
-  aim: { label: 'AIM', values: [['pull', 'PULL BACK'], ['aim', 'POINT AT IT']] },
+  drag: { label: 'DRAG', values: [['swipe', 'TOWARD IT'], ['pull', 'PULL BACK']] },
+  coach: { label: 'COACH', values: [['on', 'ON'], ['off', 'OFF']] },
   speed: { label: 'SPEED', values: [['slow', 'SLOW'], ['normal', 'NORMAL'], ['fast', 'FAST']] },
   target: { label: 'PLAY TO', values: [['7', '7'], ['11', '11'], ['21', '21']] },
   beach: { label: 'BEACH', values: [['noon', 'NOON'], ['sunset', 'SUNSET'], ['night', 'NIGHT']] },
 };
 export const SPEED: Record<Settings['speed'], number> = { slow: 0.75, normal: 0.92, fast: 1.12 };
-const KEY = 'beachvball.settings';
-const DEFAULTS: Settings = { level: 'rookie', aim: 'pull', speed: 'normal', target: '7', beach: 'noon' };
+const KEY = 'beachvball.settings.2';
+const DEFAULTS: Settings = { level: 'rookie', drag: 'swipe', coach: 'on', speed: 'normal', target: '7', beach: 'noon' };
 
 export function loadSettings(): Settings {
   const s = { ...DEFAULTS };
@@ -34,3 +35,13 @@ export function cycle(s: Settings, k: keyof Settings): void {
   Object.assign(s, { [k]: v[(i + 1) % v.length][0] });
 }
 export const valueName = (s: Settings, k: keyof Settings): string => (OPTIONS[k].values as [string, string][]).find(([id]) => id === s[k])![1];
+
+/** How many times the coach has walked you through each job (he stops after two). */
+export type Lesson = 'pass' | 'set' | 'spike' | 'block';
+const LESSONS = 'beachvball.lessons.2';
+export function loadLessons(): Partial<Record<Lesson, number>> {
+  try { return JSON.parse(localStorage.getItem(LESSONS) ?? '{}') as Partial<Record<Lesson, number>>; } catch { return {}; }
+}
+export function saveLessons(l: Partial<Record<Lesson, number>>): void {
+  try { localStorage.setItem(LESSONS, JSON.stringify(l)); } catch { /* ignore */ }
+}
