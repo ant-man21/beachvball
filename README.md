@@ -34,3 +34,6 @@ npm run build                       # type-check, then one self-contained file: 
 npm run test:smoke                  # plays dist/ on an emulated phone with real touches (needs Playwright)
 LEVEL=pro node scripts/feel.ts 300  # plays rallies with different habits and compares them
 ```
+
+## Deploy
+Every push to `main` builds the game and puts it on GitHub Pages (`.github/workflows/deploy.yml`): https://ant-man21.github.io/beachvball/
