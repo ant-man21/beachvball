@@ -26,12 +26,16 @@ export type Tone = [string, string, string];
 export const tone = (c: string, k = 1): Tone => [shade(c, 0.22 * k), c, shade(c, -0.24 * k)];
 
 export class Px {
-  w: number; h: number; d: Uint32Array; private img: ImageData; private cv: HTMLCanvasElement; private cx: CanvasRenderingContext2D;
-  constructor(w: number, h: number) {
+  w: number; h: number; d: Uint32Array;
+  /** Everything drawn is scaled by this about (ox, oy). */
+  zoom = 1; ox = 0; oy = 0;
+  private img: ImageData; private cv: HTMLCanvasElement; private cx: CanvasRenderingContext2D;
+  /** `live`: redrawn all the time, so keep it in ordinary memory. */
+  constructor(w: number, h: number, live = false) {
     this.w = w; this.h = h;
     this.cv = document.createElement('canvas');
     this.cv.width = w; this.cv.height = h;
-    this.cx = this.cv.getContext('2d')!;
+    this.cx = this.cv.getContext('2d', { willReadFrequently: live })!;
     this.img = this.cx.createImageData(w, h);
     this.d = new Uint32Array(this.img.data.buffer);
   }
@@ -39,6 +43,7 @@ export class Px {
   bake(): HTMLCanvasElement { this.cx.putImageData(this.img, 0, 0); return this.cv; }
   set(x: number, y: number, c: number): void { x = Math.round(x); y = Math.round(y); if (x >= 0 && y >= 0 && x < this.w && y < this.h) this.d[y * this.w + x] = c; }
   rect(x: number, y: number, w: number, h: number, c: string): void {
+    if (this.zoom !== 1) { const k = this.zoom; x = this.ox + (x - this.ox) * k; y = this.oy + (y - this.oy) * k; w = Math.max(1, w * k); h = Math.max(1, h * k); }
     const n = col(c), x0 = Math.max(0, Math.round(x)), y0 = Math.max(0, Math.round(y)), x1 = Math.min(this.w, Math.round(x + w)), y1 = Math.min(this.h, Math.round(y + h));
     for (let j = y0; j < y1; j++) this.d.fill(n, j * this.w + x0, Math.max(j * this.w + x0, j * this.w + x1));
   }
@@ -50,6 +55,7 @@ export class Px {
     }
   }
   oval(cx: number, cy: number, rx: number, ry: number, t: Tone | string): void {
+    if (this.zoom !== 1) { const k = this.zoom; cx = this.ox + (cx - this.ox) * k; cy = this.oy + (cy - this.oy) * k; rx *= k; ry *= k; }
     const [a, b, c] = typeof t === 'string' ? [t, t, t] : t, A = col(a), B = col(b), D = col(c);
     for (let y = Math.floor(cy - ry); y <= cy + ry; y++) for (let x = Math.floor(cx - rx); x <= cx + rx; x++) {
       const u = (x + 0.5 - cx) / rx, v = (y + 0.5 - cy) / ry;
@@ -60,6 +66,7 @@ export class Px {
   }
   /** A tapered limb from one round end to the other, lit from the upper left. */
   limb(x0: number, y0: number, x1: number, y1: number, r0: number, r1: number, t: Tone): void {
+    if (this.zoom !== 1) { const k = this.zoom; x0 = this.ox + (x0 - this.ox) * k; y0 = this.oy + (y0 - this.oy) * k; x1 = this.ox + (x1 - this.ox) * k; y1 = this.oy + (y1 - this.oy) * k; r0 = Math.max(0.7, r0 * k); r1 = Math.max(0.7, r1 * k); }
     const A = col(t[0]), B = col(t[1]), D = col(t[2]), dx = x1 - x0, dy = y1 - y0, L = dx * dx + dy * dy || 1, R = Math.max(r0, r1);
     for (let y = Math.floor(Math.min(y0, y1) - R); y <= Math.max(y0, y1) + R; y++) for (let x = Math.floor(Math.min(x0, x1) - R); x <= Math.max(x0, x1) + R; x++) {
       const k = clamp(((x - x0) * dx + (y - y0) * dy) / L, 0, 1), u = x - (x0 + dx * k), v = y - (y0 + dy * k), r = r0 + (r1 - r0) * k, d2 = u * u + v * v;

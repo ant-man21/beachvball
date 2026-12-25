@@ -3,7 +3,7 @@ import { W } from './config.ts';
 import { Game } from './game.ts';
 
 const canvas = document.getElementById('game') as HTMLCanvasElement;
-const ctx = canvas.getContext('2d')!;
+const ctx = canvas.getContext('2d', { alpha: false })!;
 
 const game = new Game();
 (window as unknown as { __game: Game }).__game = game; // a handle for tests
@@ -11,12 +11,13 @@ const game = new Game();
 /** The picture is always W wide; its height follows the shape of the screen. */
 function fit(): void {
   const h = Math.round(Math.min(960, Math.max(700, (W * window.innerHeight) / window.innerWidth)) / 2) * 2, s = Math.min(window.innerWidth / W, window.innerHeight / h);
-  if (canvas.height !== h || canvas.width !== W) { canvas.width = W; canvas.height = h; game.resize(h); }
+  if (canvas.height !== h || canvas.width !== W) { canvas.width = W; canvas.height = h; game.resize(h); game.render(ctx); } // changing the size wipes the picture, so draw it again at once
   canvas.style.width = `${Math.floor(W * s)}px`;
   canvas.style.height = `${Math.floor(h * s)}px`;
 }
 fit();
-window.addEventListener('resize', fit);
+let settle = 0;
+window.addEventListener('resize', () => { clearTimeout(settle); settle = window.setTimeout(fit, 120); });
 window.addEventListener('orientationchange', () => setTimeout(fit, 100));
 
 const world = (e: PointerEvent) => {
@@ -35,8 +36,9 @@ window.addEventListener('pointerdown', (e) => {
 window.addEventListener('pointermove', (e) => { if (e.pointerId === finger) game.pointerMove(world(e)); });
 window.addEventListener('pointerup', (e) => { if (e.pointerId === finger) { finger = null; game.pointerUp(world(e)); } });
 window.addEventListener('pointercancel', (e) => { if (e.pointerId === finger) { finger = null; game.pointerLost(); } });
-document.addEventListener('contextmenu', (e) => e.preventDefault());
-document.addEventListener('touchmove', (e) => e.preventDefault(), { passive: false });
+// Holding a finger down is how you play, but phones take a long press as "select this" and
+// paint the page blue. Stop that at the touch itself, not just the menu that follows.
+for (const t of ['touchstart', 'touchmove', 'contextmenu', 'selectstart', 'dragstart']) document.addEventListener(t, (e) => { if (e.cancelable) e.preventDefault(); }, { passive: false });
 document.addEventListener('visibilitychange', () => { if (document.hidden && game.screen === 'play') game.paused = true; });
 
 let last = performance.now();

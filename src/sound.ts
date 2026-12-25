@@ -51,6 +51,7 @@ export class Sound {
   block(): void { this.tone('square', 190, 70, 0.12, 0.35); this.noise('bandpass', 900, 300, 0.12, 0.8); }
   sand(hard: boolean): void { this.noise('lowpass', hard ? 2600 : 1200, 200, hard ? 0.34 : 0.18, hard ? 0.9 : 0.4); if (hard) this.tone('sine', 110, 40, 0.24, 0.8); }
   jump(): void { this.noise('bandpass', 500, 1500, 0.13, 0.16, 0.03); }
+  wobble(): void { this.tone('sine', 900, 620, 0.07, 0.12); }
   miss(): void { this.noise('bandpass', 1600, 500, 0.16, 0.3, 0.03); }
   net(): void { this.noise('bandpass', 700, 400, 0.18, 0.4); }
   whistle(): void { this.tone('square', 2300, 2350, 0.16, 0.05); this.tone('square', 2300, 2280, 0.3, 0.05, 0.2); }

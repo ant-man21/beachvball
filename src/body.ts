@@ -1,6 +1,5 @@
 // The players. Each one is a skeleton that eases from pose to pose, drawn fresh every frame
 // as shaded pixel art, so a swing really swings.
-import { PX } from './config.ts';
 import { Px, type Tone, shade, tone } from './px.ts';
 import type { Player, Pose } from './sim.ts';
 import { clamp, lerp } from './util.ts';
@@ -35,27 +34,27 @@ const POSES: Record<Pose | 'follow' | 'charge', Bones> = {
   cheer: [36, -0.1, -11, 25, 13, 26, -7, 0, 7, 0, -0.25, 1, 1],
   sad: [32, 0.5, 6, -25, 9, -24, -6, 0, 7, 0, 0.6, 0, 0],
   serve: [34, 0.1, 17, -4, -9, 10, -7, 0, 9, 0, -0.1, 0, 2],
+  toss: [35, -0.1, 14, 24, -13, 9, -8, 0, 9, 0, -0.4, 1, 2],
 };
 const THIGH = 18, SHIN = 19, ARM = 14, FORE = 15, TORSO = 21;
 const SIZE = 164, OX = 82, OY = 132; // where the feet are in the picture
 
-export interface Body { bones: Bones; hair: number; lastX: number; squash: number }
+interface Body { bones: Bones; hair: number; pics: [Px, Px]; turn: number }
 const bodies = new Map<string, Body>();
-const pic = new Px(SIZE, SIZE);
 
 /** Moves a player's skeleton toward what they're doing. */
 export function ease(p: Player, now: number, dt: number, charging: boolean): void {
   let b = bodies.get(p.id);
-  if (!b) bodies.set(p.id, (b = { bones: [...POSES.ready], hair: 0, lastX: p.x, squash: 0 }));
-  const age = now - p.poseAt, speed = Math.abs(p.vx), run = !p.air && speed > 1 && (p.pose === 'ready' || p.pose === 'load' || p.pose === 'platform' || p.pose === 'hands');
+  if (!b) bodies.set(p.id, (b = { bones: [...POSES.ready], hair: 0, pics: [new Px(SIZE, SIZE, true), new Px(SIZE, SIZE, true)], turn: 0 }));
+  const age = now - p.poseAt, speed = Math.hypot(p.vx, p.vy), run = !p.air && speed > 1 && (p.pose === 'ready' || p.pose === 'load' || p.pose === 'platform' || p.pose === 'hands');
   const name = p.pose === 'swing' && age > 0.09 ? 'follow' : p.pose === 'platform' && charging ? 'charge' : p.pose === 'cock' && age < 0.1 ? 'rise' : p.pose;
   const goal: Bones = [...POSES[name]];
   if (run) {
-    const a = p.run * 3.6, k = clamp(speed / 3, 0.5, 1) * Math.sign(p.vx * p.face || 1), s = Math.sin(a), c = Math.cos(a);
+    const a = p.run * 3.6, k = clamp(speed / 3, 0.5, 1) * (p.vx * p.face < -0.5 ? -1 : 1), s = Math.sin(a), c = Math.cos(a);
     goal[0] = 32 + Math.abs(c) * 3; goal[1] = 0.3 * k + (p.pose === 'platform' ? 0.25 : 0);
     goal[6] = s * 17 * k; goal[7] = Math.max(0, c) * 13; goal[8] = -s * 17 * k; goal[9] = Math.max(0, -c) * 13;
     if (p.pose !== 'hands' && p.pose !== 'platform') { goal[2] = -s * 13; goal[3] = -13 + Math.max(0, -s) * 9; goal[4] = s * 13; goal[5] = -13 + Math.max(0, s) * 9; goal[11] = goal[12] = 0; }
-  } else if (p.pose === 'ready') { const s = Math.sin(now * 5 + p.home * 3); goal[0] += s * 1.2; goal[3] += s; goal[5] += s; }
+  } else if (p.pose === 'ready') { const s = Math.sin(now * 5 + p.home.x * 3); goal[0] += s * 1.2; goal[3] += s; goal[5] += s; }
   const rate = p.pose === 'swing' ? (age < 0.09 ? 60 : 22) : p.pose === 'dive' ? 26 : run ? 26 : 17, f = 1 - Math.exp(-rate * dt);
   for (let i = 0; i < 11; i++) b.bones[i] = lerp(b.bones[i], goal[i], f);
   b.bones[11] = goal[11]; b.bones[12] = goal[12];
@@ -74,12 +73,14 @@ function bend(ax: number, ay: number, bx: number, by: number, l0: number, l1: nu
   return [jx, jy, ex, ey];
 }
 
-/** Draws one player with their feet at (x, y) on the canvas. `glow` is the outline colour. */
-export function drawBody(ctx: CanvasRenderingContext2D, p: Player, x: number, y: number, glow: string, flash: number): void {
+/** Draws one player, k times life size, with their feet at (x, y) on the canvas. `glow` is the outline colour. */
+export function drawBody(ctx: CanvasRenderingContext2D, p: Player, x: number, y: number, k: number, glow: string, flash: number): void {
   const b = bodies.get(p.id);
   if (!b) return;
-  const L = LOOKS[p.id], g = pic, B = b.bones, skin = tone(L.skin), dark = tone(shade(L.skin, -0.16)), top = tone(L.top), trunks = tone(L.trunks), hair = tone(L.hair);
+  b.turn ^= 1; // two pictures each, in turn: redrawing one the screen may still be reading makes some phones flicker
+  const L = LOOKS[p.id], g = b.pics[b.turn], B = b.bones, skin = tone(L.skin), dark = tone(shade(L.skin, -0.16)), top = tone(L.top), trunks = tone(L.trunks), hair = tone(L.hair);
   g.clear();
+  Object.assign(g, { zoom: k, ox: OX, oy: OY });
   const hx = OX, hy = OY - B[0], sx = hx + Math.sin(B[1]) * TORSO, sy = hy - Math.cos(B[1]) * TORSO; // y goes down here
   const leg = (fx: number, fy: number, t: Tone, k: number) => {
     const [kx, ky, ex, ey] = bend(hx + k, hy, hx + fx, OY - 2 - fy, THIGH, SHIN, 1);
@@ -119,7 +120,7 @@ export function drawBody(ctx: CanvasRenderingContext2D, p: Player, x: number, y:
   if (glow) g.outline(glow);
   const c = g.bake();
   ctx.save();
-  ctx.translate(Math.round(x), Math.round(y - p.z * PX));
+  ctx.translate(Math.round(x), Math.round(y));
   if (p.face < 0) ctx.scale(-1, 1);
   ctx.drawImage(c, -OX, -OY);
   ctx.restore();

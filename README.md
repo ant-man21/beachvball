@@ -1,24 +1,27 @@
 # beachvball
 
-Two-on-two beach volleyball for a phone held upright: side view, pixel art, one finger, played in the browser. A playable test (POC) of the feel.
+Two-on-two beach volleyball for a phone held upright: side view with a court that has depth, pixel art, one finger, played in the browser. A playable test (POC) of the feel.
 
 ## How it plays
 Your players run to the ball. **You make every hit.** It's one move throughout: press, drag to aim, let go at the right moment.
 
 | Touch | Your finger |
 |---|---|
-| **Pass** | Hold, let go as the ring closes on the ball. Drag to steer it |
-| **Set** | The same. Drag up for a higher set, forward or back to move it |
+| **Serve** | Pick FLOAT or JUMP. Press to toss, drag to aim, let go to hit |
+| **Pass** | Hold, let go as the ball arrives. Drag to steer it |
+| **Set** | The same. Drag up or down to slide it along the net |
 | **Spike** | Press to jump. Time slows while you hang: drag to aim, let go to swing |
-| **Their ball** | Slide to move your digger |
+| **Their ball** | Slide any way to move your digger |
 | **Their spike** | Tap to jump and block |
 
-- **Timing** decides how clean the hit is: perfect goes where you aimed, early or late sprays. A spike hit at the top of the jump is the hardest.
-- **Aim** decides whether it scores. Down is steep, sideways is deep, up is a soft roll over the block.
-- Look before you swing: if their blocker is up, go over; if their digger is deep, hit it short. Keep hitting the same spot and the digger waits there.
+- The court has depth. Drag right for deep, left for short, up for the far side, down for the near side. Pull well back for a soft shot over the block.
+- **Timing** decides how clean the hit is: perfect goes where you aimed and punches through a block, early or late sprays. A spike hit at the top of the jump is the hardest.
+- **Aim** decides whether it scores. Look before you swing: hit round the blocker or over them, and away from the digger. Keep hitting the same spot and the digger waits there.
+- A **float** serve wobbles, so it's hard to pass. A **jump** serve is fast and harder to time.
 - Nobody saves you. Miss the ball and it drops.
+- The **timing rings** show on ROOKIE only. TIMING RINGS on the menu turns them on or off everywhere.
 
-**Spike practice** on the menu tosses you one set after another. Serves happen by themselves. Rally scoring, win by two.
+**Spike practice** on the menu tosses you one set after another. You serve first. Rally scoring, win by two.
 
 ## Develop
 ```sh
